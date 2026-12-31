@@ -1,0 +1,8 @@
+/micro-hct
+/target/
+/.blood/
+/.vendor/
+/models/
+*.partial
+.env
+/.codex-local/

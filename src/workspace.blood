@@ -1,0 +1,179 @@
+/// File tools only operate on Blood projects. Paths are relative to the user-selected directory.
+namespace micro_hct
+
+pub struct Workspace {
+    pub cwd: str,
+    pub permission: str,
+    pub reads: Map<str, str> = Map.new(),
+    pub changed: Vec<str> = [],
+    pub checks: Vec<str> = [],
+}
+
+pub fn directory(base: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let home = std.sys.home_dir() ?? base.clone()
+    let path = if name == "~" { home } else if name.starts_with("~/") {
+        std.path.join(home, name[2u64..name.len()].clone())
+    } else if name.starts_with("/") { name.clone() } else { std.path.join(base, name) }
+    let real = std.sys.Fs.resolve(path)?
+    if !(std.sys.Fs.stat(real)?.kind is .Dir) { fail Problem { msg: "${name} is not a directory." } }
+    real
+}
+
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[0u64..s.floor_char_boundary(max)]}\n[truncated]"
+}
+
+priv fn source(name: str) -> bool {
+    name.ends_with(".blood") || name == "package.lock"
+}
+
+priv fn readable(name: str) -> bool {
+    source(name) || name.ends_with(".md")
+}
+
+priv fn excluded(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "target" || name == "models"
+}
+
+priv fn Workspace.resolve(ws: Workspace, name: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if name.is_empty() || name.starts_with("/") || name.contains("\\") || name.contains("\x00") {
+        fail Problem { msg: "Use a relative Blood project path." }
+    }
+    let path = ws.cwd.clone()
+    for part in name.split("/") {
+        if part == "." || part.is_empty() { continue }
+        if excluded(part) { fail Problem { msg: "Path outside Blood project scope." } }
+        path = std.path.join(path, part)
+        if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind is .Symlink {
+            fail Problem { msg: "Refusing symbolic link ${part}." }
+        }
+    }
+    path
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 512_000u64)?
+    data.to_str() catch { std.Malformed { .. } => fail Problem { msg: "Expected UTF-8 source." } }
+}
+
+priv fn Workspace.read(mut ws: Workspace, path: str, start_line: u64) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let text = read_source(path)?
+    let page = read_page(text, start_line)?
+    if ws.reads.len() >= 16u64 { ws.reads = Map.new() }
+    ws.reads.insert(path.clone(), move text)
+    page
+}
+
+priv fn read_page(text: str, start_line: u64) -> str fails { Problem } {
+    if start_line == 1u64 && text.len() <= 6000u64 { return text.clone() }
+    if start_line == 0u64 { fail Problem { msg: "Line numbers start at 1." } }
+    let lines = text.lines_views()
+    if start_line > lines.len() { fail Problem { msg: "Only ${lines.len()} lines in file." } }
+    let out: str = ""
+    for i in (start_line - 1u64)..lines.len() {
+        let line = lines[i]
+        if !out.is_empty() && out.len() + line.len() > 6000u64 {
+            out.push("[truncated, continue with start_line ${i + 1u64}]")
+            break
+        }
+        if line.len() > 6000u64 {
+            out.push(clip(line.to_owned(), 6000u64))
+            break
+        }
+        out.push("${line}\n")
+    }
+    out
+}
+
+priv fn Workspace.create(ws: Workspace, path: str, content: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail Problem { msg: "File already exists. Read it and use edit_file." } }
+    if content.is_empty() { fail Problem { msg: "Missing file content." } }
+    let parent = std.path.parent(path) ?? ws.cwd.clone()
+    std.sys.Fs.make_dir_all(parent)?
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+    "Created"
+}
+
+priv fn Workspace.edit(mut ws: Workspace, path: str, old: str, replacement: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let .Some(previous) = ws.reads.get_view(path) else {
+        fail Problem { msg: "Use read_file before editing." }
+    }
+    let text = read_source(path)?
+    if previous != text { fail Problem { msg: "File changed. Read it again." } }
+    if old.is_empty() || std.text.count(text, old) != 1u64 || old == replacement {
+        fail Problem { msg: "Supply one exact, unique old string and a different replacement." }
+    }
+    // write_text preserves the existing file mode across atomic replacement.
+    std.sys.write_text(path, text.replace(old, replacement))?
+    let _ = ws.reads.remove(path)
+    "Edited"
+}
+
+priv struct Scan {
+    mode: str,
+    query: str,
+    output: str = "",
+    visited: u64 = 0u64,
+}
+
+priv fn Scan.walk(mut scan: Scan, dir: str, prefix: str, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 12u64 { return }
+    for entry in std.sys.Fs.list(dir)? {
+        if scan.output.len() >= 6000u64 || scan.visited >= 1000u64 { break }
+        scan.visited += 1u64
+        if excluded(entry.name) { continue }
+        let path = std.path.join(dir, entry.name)
+        let relative = "${prefix}${entry.name}"
+        if entry.kind is .Dir {
+            if scan.mode == "list_directory" { scan.output.push("${relative}/\n") }
+            else { scan.walk(path, "${relative}/", depth + 1u64)? }
+        } else if entry.kind is .File && readable(entry.name) {
+            if scan.mode == "list_directory" {
+                scan.output.push("${relative}\n")
+                continue
+            }
+            if !source(entry.name) { continue }
+            let body = read_source(path) catch { Problem { .. } | std.sys.IoError { .. } => continue }
+            if scan.mode == "add" {
+                scan.output.push("File ${relative}\n${clip(body, 6000u64)}\n")
+            } else {
+                let n = 0u64
+                for line in body.lines_views() {
+                    n += 1u64
+                    if line.contains(scan.query) { scan.output.push("${relative}:${n}: ${clip(line.to_owned(), 360u64)}\n") }
+                    if scan.output.len() >= 6000u64 { break }
+                }
+            }
+        }
+    }
+}
+
+pub fn Workspace.inspect(mut ws: Workspace, tool: str, name: str, query: str = "", start_line: u64 = 1u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let path = ws.resolve(name)?
+    if tool == "read_file" || (tool == "add" && std.sys.Fs.stat(path)?.kind is .File) {
+        if !readable(std.path.file_name(path) ?? "") { fail Problem { msg: "Read Blood source, package.lock or Markdown only." } }
+        return ws.read(path, start_line)?
+    }
+    if tool == "search_code" && query.is_empty() { fail Problem { msg: "Missing search query." } }
+    let scan = Scan { mode: tool.clone(), query: query.clone() }
+    scan.walk(path, "", 0u64)?
+    if scan.visited >= 1000u64 { scan.output.push("[scan limit]\n") }
+    if scan.output.is_empty() { "(no matches)" } else { clip(scan.output, 6000u64) }
+}
+
+pub fn Workspace.change(mut ws: Workspace, action: Action) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let Action { tool, path: name, value: content, old } = action.clone()
+    if ws.permission == "read-only" { fail Problem { msg: "Read-only session." } }
+    let path = ws.resolve(name)?
+    if !source(std.path.file_name(path) ?? "") { fail Problem { msg: "Only .blood files and package.lock can be written." } }
+    let verb = if tool == "create_file" { ws.create(path, content)? }
+        else if tool == "edit_file" { ws.edit(path, old, content)? }
+        else { fail Problem { msg: "Unknown operation." } }
+    if !ws.changed.contains(name) { ws.changed.push(name.clone()) }
+    ws.checks.clear()
+    "${verb} ${name}"
+}
+

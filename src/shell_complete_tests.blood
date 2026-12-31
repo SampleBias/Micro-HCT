@@ -1,0 +1,96 @@
+namespace micro_hct
+
+test "shell Tab completion completes cd directories uniquely, drills down, and skips files" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/work/src/tools")?
+        std.sys.Fs.make_dir_all("/work/src/ui")?
+        std.sys.Fs.make_dir_all("/work/skills")?
+        std.sys.Fs.make_dir_all("/work/.hidden_dir")?
+        std.sys.write_text("/work/sr_notes.txt", "not a dir\n")?
+
+        // `cd sr` ignores `sr_notes.txt` and completes uniquely to `cd src/` (no trailing space).
+        let c1 = complete_shell_line("cd sr", 5u64, "/work")
+        assert c1.changed && c1.line == "cd src/" && c1.cursor == 7u64 && c1.candidates.is_empty()
+
+        // Pressing Tab again at `cd src/` lists subdirectories `tools/` and `ui/`.
+        let c2 = complete_shell_line("cd src/", 7u64, "/work")
+        assert !c2.changed && c2.candidates == ["tools/", "ui/"]
+
+        // Drilling into `cd src/t` completes uniquely to `cd src/tools/`.
+        let c3 = complete_shell_line("cd src/t", 8u64, "/work")
+        assert c3.changed && c3.line == "cd src/tools/" && c3.cursor == 13u64
+
+        // Hidden directories only appear when prefix starts with `.`.
+        // Since both visible dirs (`skills/`, `src/`) share prefix `s`, first Tab extends `cd ` to `cd s`,
+        // and the next Tab lists both candidates while still excluding `.hidden_dir/`.
+        let c_open = complete_shell_line("cd ", 3u64, "/work")
+        assert c_open.changed && c_open.line == "cd s" && c_open.cursor == 4u64
+        let c_list = complete_shell_line("cd s", 4u64, "/work")
+        assert !c_list.changed && c_list.candidates == ["skills/", "src/"]
+        let c_dot = complete_shell_line("cd .h", 5u64, "/work")
+        assert c_dot.changed && c_dot.line == "cd .hidden_dir/"
+
+        // Completing an already-exact directory name appends `/`, and cd resolves trailing `/`.
+        let c_exact = complete_shell_line("cd src", 6u64, "/work")
+        assert c_exact.changed && c_exact.line == "cd src/"
+    }
+}
+
+test "shell Tab completion extends longest common prefix, completes files and commands, and escapes spaces" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/blood")
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/blood", "bin")?
+        std.sys.Fs.make_dir_all("/home/blood/projects")?
+        std.sys.Fs.make_dir_all("/work/My Folder")?
+        std.sys.write_text("/work/cli.blood", "")?
+        std.sys.write_text("/work/cli_tests.blood", "")?
+        std.sys.write_text("/work/README.md", "")?
+
+        // Longest common prefix extension for multiple matching files.
+        let lcp = complete_shell_line("cat c", 5u64, "/work")
+        assert lcp.changed && lcp.line == "cat cli" && lcp.cursor == 7u64
+        let list = complete_shell_line("cat cli", 7u64, "/work")
+        assert !list.changed && list.candidates == ["cli.blood", "cli_tests.blood"]
+
+        // Unique file adds trailing space.
+        let uniq = complete_shell_line("cat RE", 6u64, "/work")
+        assert uniq.changed && uniq.line == "cat README.md " && uniq.cursor == 14u64
+
+        // Home directory `~/` completion preserves tilde.
+        let home = complete_shell_line("cd ~/pr", 7u64, "/work")
+        assert home.changed && home.line == "cd ~/projects/"
+
+        // Escaping spaces in unquoted and double-quoted cd targets + unquote round-trip.
+        let sp = complete_shell_line("cd My", 5u64, "/work")
+        assert sp.changed && sp.line == "cd My\\ Folder/"
+        assert unquote_shell_word("My\\ Folder/") == "My Folder/"
+        let dq = complete_shell_line("cd \"My", 6u64, "/work")
+        assert dq.changed && dq.line == "cd \"My Folder/"
+        assert unquote_shell_word("\"My Folder/\"") == "My Folder/"
+
+        // Command completion from PATH and builtins (including after `&&`).
+        let cmd1 = complete_shell_line("bloo", 4u64, "/work")
+        assert cmd1.changed && cmd1.line == "blood "
+        let piped = complete_shell_line("pwd && cd My", 12u64, "/work")
+        assert piped.changed && piped.line == "pwd && cd My\\ Folder/"
+    }
+}
+
+test "completion columns formatter lays out multiple candidates neatly" {
+    let grid = micro_hct.ui.format_completion_columns(["client/", "project/", "tools/", "ui/"], 40u64)
+    assert grid.contains("client/") && grid.contains("tools/") && grid.contains("ui/")
+}
+
+test "Tab preserves apostrophes and omits control characters from candidates" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.write_text("/author's.blood", "")?
+        std.sys.write_text("/author\n.blood", "")?
+        std.sys.write_text("/author\x1b.blood", "")?
+        let line = "cat 'auth"
+        let comp = complete_shell_line(line, line.len(), "/")
+        assert comp.changed && comp.line == "cat 'author'\\''s.blood' "
+        assert unquote_shell_word(comp.line[4u64..comp.line.len()].trim()) == "author's.blood"
+    }
+}

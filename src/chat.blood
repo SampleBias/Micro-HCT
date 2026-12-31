@@ -1,0 +1,146 @@
+namespace micro_hct
+
+pub fn menu(cwd: str, permission: str, cols: u64) needs { std.sys.Env, std.sys.Stdio } {
+    let narrow = cols > 0u64 && cols < 59u64
+    let width = if cols > 6u64 { cols - 5u64 } else { 76u64 }
+    let model = if narrow { "Qwen 3.5 4B · Q4_K_M" } else { "Qwen 3.5 4B Blood Coding Agent · Q4_K_M" }
+    let tag = if narrow { "auto" } else { "auto-selected" }
+    let out = "  ${micro_hct.ui.accent("1 ●")} ${micro_hct.ui.strong(model)}  ${micro_hct.ui.muted(tag)}\n\n"
+    let files = if permission == "read-only" { "read_file  list_directory  search_code" }
+        else { "read_file  list_directory  search_code\ncreate_file  edit_file  blood" }
+    for (key, value) in [
+        ("Tools", files),
+        ("Filesystem", "/pwd  /cd path  !  !cd path  !cmd  Tab"),
+        ("File operations", "/add file  /add folder"),
+        ("Blood", "/check  /lint  /test  /build"),
+        ("Commands", "/menu  /status  /clear  /skills  exit"),
+        ("Steer", "Ctrl+I or Ctrl+C during generation"),
+    ] {
+        let label = micro_hct.ui.accent(key)
+        out.push("  ${label}")
+        if narrow { out.push("\n") }
+        let first = true
+        for line in value.lines_views() {
+            let pad = if narrow { 4u64 } else if first { 17u64 - key.len() } else { 19u64 }
+            out.push("${micro_hct.ui.repeat_str(" ", pad)}${micro_hct.ui.primary(line.to_owned())}\n")
+            first = false
+        }
+    }
+    out.push("\n  ${micro_hct.ui.muted(micro_hct.ui.fit_label(cwd, width))}\n")
+    micro_hct.ui.write_out_quiet(out)
+}
+
+priv fn Session.navigate(mut s: Session, raw: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let path = if raw.is_empty() { "~" } else { unquote_shell_word(raw) }
+    let cwd = directory(s.ws.cwd, path)?
+    s.ws = Workspace { cwd, permission: s.ws.permission.clone() }
+    s.context = ""
+    s.used = 0u64
+    s.record("workspace", s.ws.cwd)
+    micro_hct.ui.display_cwd(s.ws.cwd)
+    true
+}
+
+priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if s.shell || line.starts_with("!") {
+        let script = if s.shell { line.clone() } else { line[1u64..line.len()].trim() }
+        if script == "exit" || script == "quit" { s.shell = false; return false }
+        if script.is_empty() { s.shell = true; return false }
+        if script == "cd" { return s.navigate("")? }
+        if script.starts_with("cd ") { return s.navigate(script[3u64..script.len()].trim())? }
+        let cmd = std.sys.command("bash")
+        cmd.args = ["-c", script]
+        cmd.cwd = s.ws.cwd.clone()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        if std.sys.Process.run_status(cmd)?.status != .Code(0u8) { micro_hct.ui.print_warning("Command failed.") }
+        return false
+    }
+    if line == "/menu" || line == "/help" || line == "1" {
+        menu(s.ws.cwd, cfg.permission, cols)
+    } else if line == "/status" || line == "/model" {
+        micro_hct.ui.print_text("${MODEL}\nLocal · ${cfg.permission} · ${cfg.ctx} tokens\nSession  ${s.log}")
+    } else if line == "/pwd" || line == "pwd" {
+        micro_hct.ui.display_cwd(s.ws.cwd)
+    } else if line.starts_with("/cd ") {
+        return s.navigate(line[4u64..line.len()].trim())?
+    } else if line == "/clear" {
+        s.context = ""
+        s.ws.reads = Map.new()
+        s.used = 0u64
+        s.record("workspace", s.ws.cwd)
+        micro_hct.ui.print_info("Conversation cleared.")
+        return true
+    } else if line.starts_with("/add ") {
+        let name = unquote_shell_word(line[5u64..line.len()].trim())
+        let body = s.ws.inspect("add", name)?
+        s.context.push("\nAttached ${name}:\n${body}\n")
+        s.context = clip(s.context, 8000u64)
+        micro_hct.ui.print_success("Attached ${name} to your next request.")
+        if s.context.ends_with("[truncated]") || body.contains("[truncated") { micro_hct.ui.print_warning("Attachment truncated.") }
+    } else if line == "/check" || line == "/lint" || line == "/test" || line == "/build" {
+        let result = s.ws.gate(line[1u64..line.len()].clone(), true)?
+        micro_hct.ui.print_text(result)
+        s.context = "Latest local command:\n${result}"
+    } else if line == "/skills" {
+        micro_hct.ui.print_text("  /skills blood        Blood development\n  /skills blood-of-ut  Verification and review")
+    } else if line == "/skills blood" || line == "/skills blood-of-ut" {
+        let name = line[8u64..line.len()].clone()
+        let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+        let file = "${dir}/skills/${name}/SKILL.md"
+        let text = std.sys.Fs.read_text(file) catch {
+            std.Malformed { .. } => fail Problem { msg: "Skill is not UTF-8." },
+            _ => ?,
+        }
+        micro_hct.ui.print_text(text)
+        s.context = clip(text, 6000u64)
+        micro_hct.ui.print_info("Skill attached to the next request.")
+    } else {
+        fail Problem { msg: "Unknown command. Use /menu." }
+    }
+    false
+}
+
+/// A restart drops the old model context on workspace changes, clear and interruption.
+pub fn Session.chat(mut s: Session, mut child: std.sys.IoChild, mut header: micro_hct.ui.LaunchHeader, cfg: Config) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
+    micro_hct.ui.print_success("Qwen 3.5 ready")
+    loop {
+        let folder = std.path.file_name(s.ws.cwd) ?? s.ws.cwd.clone()
+        let line = if !s.pending.is_empty() { std.mem.take(mut s.pending) } else {
+            let .Some(input) = micro_hct.ui.read_prompt(mut s.reader, mut header, LABEL, cfg.permission, s.shell,
+                s.used, cfg.ctx, s.ws.cwd, folder, s.history) else { return false }
+            input.trim()
+        }
+        if line.is_empty() { continue }
+        if !s.shell && (line == "exit" || line == "quit" || line == "/exit") { return false }
+        s.history.push(line.clone())
+        if s.shell || line.starts_with("/") || line.starts_with("!") || line == "pwd" || line == "1" {
+            let restart = s.command(line, cfg, header.cols) catch {
+                Problem { msg } => { micro_hct.ui.print_error(msg); false },
+                std.sys.IoError { kind, path } => { micro_hct.ui.print_error("${kind} at ${path}"); false },
+            }
+            if restart {
+                if line == "/clear" { header.clear_work() }
+                return true
+            }
+            continue
+        }
+        let answer = s.task(mut child, line) catch {
+            Problem { msg } => {
+                if msg == "Interrupted" {
+                    micro_hct.ui.print_warning("Interrupted. Enter guidance, or press Enter to continue.")
+                    let .Some(guide) = micro_hct.ui.prompt_line(mut s.reader, "Guide [${folder}]>") else { return false }
+                    s.pending = "${line}\nResume after interruption. Re-read current files. Guidance: ${guide}"
+                } else { micro_hct.ui.print_error(msg) }
+                s.used = 0u64
+                return true
+            },
+            _ => ?,
+        }
+        let md = micro_hct.ui.MarkdownStream.new()
+        md.push_chunk(answer)
+        md.finish()
+    }
+}

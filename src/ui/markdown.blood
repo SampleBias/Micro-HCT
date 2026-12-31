@@ -1,0 +1,189 @@
+/// Streaming Markdown for assistant replies. Buffer only incomplete spans and line-oriented markup.
+namespace micro_hct.ui
+
+priv const CODE_END: str = "└────────────────────────────────────────────"
+
+pub struct MarkdownStream {
+    pub pending_line: str = "",
+    pub in_code_fence: bool = false,
+    pub colored: bool = false,
+    priv sent_prefix: bool = false,
+    priv waiting_for: str = "",
+}
+
+pub fn MarkdownStream.new() -> MarkdownStream needs { std.sys.Env, std.sys.Stdio } {
+    MarkdownStream { colored: color_enabled() }
+}
+
+pub fn MarkdownStream.push_chunk(mut ms: MarkdownStream, chunk: str) needs { std.sys.Env, std.sys.Stdio } {
+    let out: str = ""
+    let start = 0u64
+    let bytes: [u8] = chunk
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' || bytes[i] == '\r' {
+            ms.pending_line.push(chunk[start..i])
+            if bytes[i] == '\n' {
+                ms.end_line(mut out)
+            }
+            start = i + 1u64
+        }
+    }
+    // Slice only at ASCII separators, never through a multi-byte UTF-8 character.
+    if start < chunk.len() {
+        let tail = chunk[start..chunk.len()]
+        if ms.pending_line.is_empty() && ms.can_stream(tail) {
+            if ms.in_code_fence && !ms.sent_prefix {
+                out.push(border("│ "))
+            }
+            append_styled(mut out, ESC_TEXT, tail, ms.colored)
+            ms.sent_prefix = true
+        } else {
+            ms.pending_line.push(tail)
+            // A long open span can receive thousands of ordinary text deltas.
+            // Only look for its closing marker when a delta could contain it.
+            if ms.waiting_for.is_empty() || tail.contains(ms.waiting_for) {
+                ms.flush_ready(mut out)
+            }
+        }
+    }
+    if !out.is_empty() {
+        write_out_quiet(out)
+    }
+}
+
+priv fn MarkdownStream.can_stream(ms: MarkdownStream, text: str) -> bool {
+    if !ms.sent_prefix {
+        let b = text.byte(0u64)
+        if b == ' ' || b == '\t' || b == '`' || b == '#' || b == '>' || b == '-' {
+            return false
+        }
+    }
+    ms.in_code_fence || (!text.contains("`") && !text.contains("*"))
+}
+
+/// Keep headings, quotes, language labels and possible horizontal rules
+/// together. Normal paragraphs, list items and indented code stream as they arrive.
+priv fn MarkdownStream.flush_ready(mut ms: MarkdownStream, mut out: str) {
+    if !ms.sent_prefix {
+        let head = ms.pending_line.trim_start_view()
+        if head.is_empty() || head.starts_with("```") || "```".starts_with(head) { return }
+        if ms.in_code_fence {
+            append_styled(mut out, ESC_BORDER, "│ ", ms.colored)
+        } else if head.starts_with("#") || head.starts_with(">")
+            || "---".starts_with(head.trim_end_view()) || "***".starts_with(head.trim_end_view()) {
+            return
+        }
+    }
+    let used = if ms.in_code_fence {
+        append_styled(mut out, ESC_TEXT, ms.pending_line, ms.colored)
+        ms.pending_line.len()
+    } else {
+        append_inline(mut out, ms.pending_line, ms.colored, false)
+    }
+    if used > 0u64 {
+        ms.sent_prefix = true
+        ms.pending_line = ms.pending_line[used..ms.pending_line.len()].clone()
+    }
+    ms.waiting_for = if ms.pending_line.starts_with("`") { "`" }
+        else if ms.pending_line.starts_with("**") { "*" }
+        else { "" }
+}
+
+priv fn MarkdownStream.end_line(mut ms: MarkdownStream, mut out: str) needs { std.sys.Env, std.sys.Stdio } {
+    let line = std.mem.take(mut ms.pending_line)
+    if !ms.sent_prefix {
+        out.push(ms.render_line(line))
+    } else if !line.is_empty() {
+        out.push(if ms.in_code_fence { primary(line) } else { render_inline_markdown(line, ms.colored) })
+    }
+    ms.sent_prefix = false
+    ms.waiting_for = ""
+    out.push("\n")
+}
+
+pub fn MarkdownStream.finish(mut ms: MarkdownStream) needs { std.sys.Env, std.sys.Stdio } {
+    let out: str = ""
+    if ms.sent_prefix || !ms.pending_line.is_empty() {
+        ms.end_line(mut out)
+    }
+    if ms.in_code_fence {
+        ms.in_code_fence = false
+        out.push("${border(CODE_END)}\n")
+    }
+    if !out.is_empty() {
+        write_out_quiet(out)
+    }
+}
+
+pub fn MarkdownStream.render_line(mut ms: MarkdownStream, line: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let trimmed = line.trim_view()
+    if trimmed.starts_with("```") {
+        ms.in_code_fence = !ms.in_code_fence
+        if !ms.in_code_fence { return border(CODE_END) }
+        let lang = trimmed[3u64..trimmed.len()].trim()
+        let label = if lang.is_empty() { "code" } else { lang }
+        return "${border("┌─ ")}${accent(label)}${border(" ────────────────────────────────────")}"
+    }
+    if ms.in_code_fence {
+        return "${border("│ ")}${primary(line)}"
+    }
+    if trimmed.starts_with("### ") {
+        return strong(trimmed[4u64..trimmed.len()].clone())
+    }
+    if trimmed.starts_with("## ") {
+        return accent(trimmed[3u64..trimmed.len()].clone())
+    }
+    if trimmed.starts_with("# ") {
+        return "${accent("▌ ")}${strong(trimmed[2u64..trimmed.len()].clone())}"
+    }
+    if trimmed.starts_with("> ") {
+        return "${border("┃ ")}${muted(trimmed[2u64..trimmed.len()].clone())}"
+    }
+    if trimmed == "---" || trimmed == "***" {
+        return border("─────────────────────────────────────────────────────────────────")
+    }
+    render_inline_markdown(line, ms.colored)
+}
+
+/// Emit whole spans between Markdown delimiters instead of copying one character at a time.
+priv fn render_inline_markdown(line: str, colored: bool) -> str {
+    if line.is_empty() { return "" }
+    let out = std.text.with_capacity(line.len() + ESC_TEXT.len() + ESC_RESET.len())
+    let _ = append_inline(mut out, line, colored, true)
+    out
+}
+
+/// Returns the byte offset of the first unmatched opening delimiter, or
+/// the end of the text. At EOL, unmatched punctuation is literal.
+priv fn append_inline(mut out: str, line: str, colored: bool, complete: bool) -> u64 {
+    if !colored || (!line.contains("`") && !line.contains("*")) {
+        append_styled(mut out, ESC_TEXT, line, colored)
+        return line.len()
+    }
+    let plain = 0u64
+    let i = 0u64
+    let bytes: [u8] = line
+    while i < bytes.len() {
+        if !complete && bytes[i] == '*' && i + 1u64 == bytes.len() { break }
+        let delim = if bytes[i] == '`' { "`" }
+            else if bytes[i] == '*' && i + 1u64 < bytes.len() && bytes[i + 1u64] == '*' { "**" }
+            else { i += 1u64; continue }
+        let start = i + delim.len()
+        let .Some(close) = line.find_sub_in(start, bytes.len(), delim) else {
+            if !complete { break }
+            i += 1u64
+            continue
+        }
+        if i > plain {
+            append_styled(mut out, ESC_TEXT, line[plain..i], true)
+        }
+        let code = if delim == "`" { ESC_CODE } else { ESC_STRONG }
+        append_styled(mut out, code, line[start..close], true)
+        i = close + delim.len()
+        plain = i
+    }
+    if plain < i {
+        append_styled(mut out, ESC_TEXT, line[plain..i], true)
+    }
+    i
+}

@@ -1,0 +1,154 @@
+/// Terminal typography and status messages shared by the REPL and CLI.
+namespace micro_hct.ui
+
+pub const VERSION: str = "0.1.0"
+pub const TAGLINE: str = "a microhematocrit local code for Blood"
+
+// Red marks actions and identity. Keep prose white and secondary text grey.
+pub const ESC_RESET: str = "\x1b[0m"
+pub const ESC_ACCENT: str = "\x1b[1;38;2;255;72;82m"
+pub const ESC_TEXT: str = "\x1b[38;2;240;240;240m"
+pub const ESC_STRONG: str = "\x1b[1;38;2;255;255;255m"
+pub const ESC_MUTED: str = "\x1b[38;2;173;173;173m"
+pub const ESC_BORDER: str = "\x1b[38;2;115;115;115m"
+pub const ESC_CODE: str = "\x1b[38;2;255;119;126m"
+
+pub fn color_enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1i32) {
+        return false
+    }
+    if std.sys.Env.var("NO_COLOR") is .Some(v) && !v.is_empty() {
+        return false
+    }
+    if std.sys.Env.var("TERM") is .Some(term) {
+        let low = std.text.ascii_lower_str(term)
+        return low != "dumb" && low != "emacs" && low != "cons25"
+    }
+    true
+}
+
+/// Only the UI emits control sequences. Strip any supplied by a shell or provider.
+pub fn append_styled(mut out: str, code: str, text: str, enabled: bool) {
+    if enabled { out.push(code) }
+    if text.contains("\x1b") {
+        out.push(strip_ansi(text))
+    } else {
+        out.push(text)
+    }
+    if enabled { out.push(ESC_RESET) }
+}
+
+pub fn paint(code: str, text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let out = std.text.with_capacity(code.len() + text.len() + ESC_RESET.len())
+    append_styled(mut out, code, text, color_enabled())
+    out
+}
+
+pub fn accent(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_ACCENT, text)
+}
+
+pub fn primary(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_TEXT, text)
+}
+
+pub fn strong(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_STRONG, text)
+}
+
+pub fn muted(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_MUTED, text)
+}
+
+pub fn border(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_BORDER, text)
+}
+
+/// Write a string to stdout, tolerating a closed output pipe so headless runs never abort.
+pub fn write_out_quiet(text: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_out_or_broken_pipe(text)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn print_text(text: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${primary(text)}\n")
+}
+
+pub fn repeat_str(unit: str, count: u64) -> str {
+    let out = std.text.with_capacity(unit.len() * count)
+    for _ in 0u64..count {
+        out.push(unit)
+    }
+    out
+}
+
+pub fn display_cwd(display_path: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("  ${muted("Working in")} ${primary(display_path)}\n\n")
+}
+
+pub fn print_warning(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${accent("Warning")} ${primary(msg)}\n")
+}
+
+pub fn print_error(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(2i32) {
+        std.sys.Stdio.eprintln("${accent("Error")} ${primary(msg)}")
+    } else {
+        std.sys.Stdio.eprintln("Error: ${msg}")
+    }
+}
+
+pub fn print_success(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${accent("✓")} ${primary(msg)}\n")
+}
+
+pub fn print_info(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${muted(msg)}\n")
+}
+
+pub fn format_tokens_short(n: u64) -> str {
+    if n >= 1_000_000u64 {
+        let tenths = (n * 10u64 + 500_000u64) / 1_000_000u64
+        "${tenths / 10u64}.${tenths % 10u64}M"
+    } else if n >= 1_000u64 {
+        let tenths = (n * 10u64 + 500u64) / 1_000u64
+        "${tenths / 10u64}.${tenths % 10u64}k"
+    } else {
+        "${n}"
+    }
+}
+
+pub fn format_context_ring(estimated_tokens: u64, max_tokens: u64) -> str {
+    let pct_tenths: u64 = if max_tokens == 0u64 {
+        0u64
+    } else {
+        let clamped = if estimated_tokens < max_tokens { estimated_tokens } else { max_tokens }
+        let raw = (clamped * 1000u64 + max_tokens / 2u64) / max_tokens
+        if raw > 1000u64 { 1000u64 } else { raw }
+    }
+    let filled: u64 = (pct_tenths * 8u64 + 500u64) / 1000u64
+    let filled_clamped: u64 = if filled > 8u64 { 8u64 } else { filled }
+    let ring: str = ""
+    for i in 0u64..8u64 {
+        if i < filled_clamped {
+            ring.push("●")
+        } else {
+            ring.push("○")
+        }
+    }
+    let whole = pct_tenths / 10u64
+    let frac = pct_tenths % 10u64
+    let pct_str = "${whole}.${frac}%"
+    let pad = if pct_str.len() < 6u64 { repeat_str(" ", 6u64 - pct_str.len()) } else { "" }
+    "ctx ${ring}  ${pad}${pct_str}  ~${format_tokens_short(estimated_tokens)} / ${format_tokens_short(max_tokens)} tok"
+}
+
+pub fn strip_ansi(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(text, mut pending, ansi.Strip.All, mut out)
+    out.to_str() ?? text.clone()
+}

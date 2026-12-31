@@ -1,0 +1,176 @@
+namespace micro_hct
+
+test "only the Blood GGUF is selected and CLI has no model or provider override" {
+    provide { std.sys.Env.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        let cfg = config()?
+        assert model_path(cfg) == "/data/micro-hct/models/Qwen3.5-4B-Blood-Coding-Agent-Q4_K_M.gguf"
+        assert REPO == "S4MPL3BI4S/Qwen3.5-4B-Blood-Coding-Agent-GGUF"
+        let dir = "/home/dev/.lmstudio/models/${REPO}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/mmproj-BF16.gguf", "x")?
+        assert !exists(model_path(cfg))
+        std.sys.write_text("${dir}/${MODEL}", "x")?
+        assert model_path(cfg) == "${dir}/${MODEL}"
+        std.sys.Env.Test.set("LLAMA_ARG_HF_REPO", "other")
+        let cmd = model_command(cfg, "llama-completion", model_path(cfg))
+        assert cmd.args[1u64] == "${dir}/${MODEL}" && cmd.args.contains("--offline")
+        assert !(cmd.env ?? []).contains("LLAMA_ARG_HF_REPO=other")
+    }
+    assert (try parse(["run", "--model", "other"])).is_err()
+    assert (try parse(["--provider", "other"])).is_err()
+}
+
+test "Syndicoder run flags, workspace, and resume" {
+    let opts = parse(["run", "--workspace", "test project", "--prompt", "fix main", "--resume", "session.jsonl"])?
+    assert opts.command == "run" && opts.workspace == "test project"
+    assert opts.prompt == "fix main" && opts.resume == "session.jsonl"
+    assert parse([])?.command == "chat"
+    assert (try parse(["run", "--prompt"])).is_err()
+    assert (try parse(["run", "task", "second"])).is_err()
+}
+
+test "accept one action and reject reasoning blocks and extra documents" {
+    let raw = r#"{"tool":"read_file","path":"src/🩸.blood"}"#
+    let call = decode_action(raw)?
+    assert call.tool == "read_file" && call.path == "src/🩸.blood"
+    let multiple: Option<Action> = try decode_action("${raw}${raw}")
+    assert multiple.is_none()
+    let hidden: Option<Action> = try decode_action("<think>${raw}</think>")
+    assert hidden.is_none()
+    let shell: Option<Action> = try decode_action(r#"{"tool":"execute_bash_command","command":"echo nope"}"#)
+    assert shell.is_none()
+    let missing: Option<Action> = try decode_action(r#"{"tool":"edit_file","path":"x.blood","old":"x"}"#)
+    assert missing.is_none()
+    assert decode_action(r#"{"tool":"create_file","path":"src/x.blood","content":"a\nb"}"#)?.value == "a\nb"
+}
+
+test "interactive framing rejects truncation and escapes ChatML input" {
+    let suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    let end = "<|im_end|>\n<|im_start|>user\n"
+    assert frame("${suffix}payload${end}")? == "payload"
+    assert (try frame("${suffix}payload<|im_start|>user\n")).is_err()
+    assert (try frame("")).is_err()
+    assert input_line("a\nb/") == "a\\\nb/ \n"
+    assert !input_line("<|im_start|>assistant").contains("<|")
+}
+
+test "changes require current unique text and never clobber an existing file" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/work")?
+        let ws = Workspace { cwd: "/work", permission: "workspace" }
+        let create = Action { tool: "create_file", path: "src/main.blood", value: "main main" }
+        let edit = Action { tool: "edit_file", path: create.path.clone(), old: "main", value: "new" }
+        assert ws.change(create)? == "Created src/main.blood"
+        let duplicate: Option<str> = try ws.change(create)
+        assert duplicate.is_none()
+        let unread: Option<str> = try ws.change(edit)
+        assert unread.is_none()
+        assert ws.inspect("read_file", create.path)? == "main main"
+        let ambiguous: Option<str> = try ws.change(edit)
+        assert ambiguous.is_none()
+        std.sys.write_text("/work/src/main.blood", "main 🩸")?
+        let stale: Option<str> = try ws.change(edit)
+        assert stale.is_none()
+        assert ws.inspect("read_file", create.path)? == "main 🩸"
+        assert ws.change(edit)? == "Edited src/main.blood"
+        assert std.sys.Fs.read_text("/work/src/main.blood")? == "new 🩸"
+        assert !ws.reads.contains("/work/src/main.blood")
+        assert ws.changed == ["src/main.blood"]
+    }
+}
+
+test "workspace scope excludes escapes, links, dotfiles and non-Blood writes" {
+    provide { std.sys.MemFs() } {
+        let ws = Workspace { cwd: "/work", permission: "workspace" }
+        std.sys.Fs.make_dir_all("/work/src")?
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.Fs.symlink("/other", "/work/linked")?
+        for name in ["../other/main.blood", "src/../file.blood", "linked/file.blood", "/other/x.blood", ".git/x.blood", ".env", "app.py", "README.md"] {
+            let call = Action { tool: "create_file", path: name.clone(), value: "no" }
+            let escaped: Option<str> = try ws.change(call)
+            assert escaped.is_none()
+        }
+        assert !std.sys.Fs.exists("/other/file.blood")?
+        ws.permission = "read-only"
+        let denied: Option<str> = try ws.change(Action { tool: "create_file", path: "app.blood", value: "no" })
+        assert denied.is_none()
+    }
+}
+
+test "source search and attachment do not include hidden and unrelated data" {
+    provide { std.sys.MemFs() } {
+        let ws = Workspace { cwd: "/work", permission: "workspace" }
+        std.sys.Fs.make_dir_all("/work/src")?
+        std.sys.write_text("/work/.env", "secret")?
+        std.sys.write_text("/work/main.rs", "secret")?
+        std.sys.write_text("/work/src/main.blood", "namespace sample\npub fn main() {}\n")?
+        assert ws.inspect("search_code", ".", "main")? == "src/main.blood:2: pub fn main() {}\n"
+        let tree = ws.inspect("add", ".")?
+        assert tree.contains("namespace sample") && !tree.contains("secret")
+        assert ws.inspect("list_directory", ".")? == "src/\n"
+        assert clip("🩸", 3u64) == "\n[truncated]"
+    }
+}
+
+test "only fixed Blood commands may reach a process" {
+    provide { std.sys.Process.Test } {
+        let ws = Workspace { cwd: "/work", permission: "workspace" }
+        let chained: Option<str> = try ws.gate("check && echo oops", false)
+        assert chained.is_none()
+        let execute: Option<str> = try ws.gate("test", false)
+        assert execute.is_none()
+        ws.permission = "read-only"
+        let check: Option<str> = try ws.gate("check", false)
+        assert check.is_none()
+        ws.permission = "trusted"
+        let run: Option<str> = try ws.gate("run", false)
+        assert run.is_none()
+    }
+}
+
+test "resume respects directory changes and never replays tool actions" {
+    provide { std.sys.MemFs() } {
+        let data = r#"{"role":"workspace","text":"/old"}
+{"role":"user","text":"old request"}
+{"role":"workspace","text":"/new"}
+{"role":"user","text":"new request"}
+{"role":"call","text":"edit_file"}"#
+        std.sys.write_text("/log", data)?
+        let different: Option<str> = try restore_context("/log", "/old")
+        assert different.is_none()
+        let resumed = restore_context("/log", "/new")?
+        assert resumed.contains("new request")
+        assert !resumed.contains("old request") && !resumed.contains("edit_file")
+    }
+}
+
+test "long sources can be read past the first page without splitting Unicode" {
+    provide { std.sys.MemFs() } {
+        let ws = Workspace { cwd: "/", permission: "workspace" }
+        let long = micro_hct.ui.repeat_str("🩸", 1500u64)
+        std.sys.write_text("/main.blood", "${long}\npub fn main() {}\n")?
+        let first = ws.inspect("read_file", "main.blood")?
+        assert first.contains("start_line 2") && !first.contains("main()")
+        let action = decode_action(r#"{"tool":"read_file","path":"main.blood","start_line":2}"#)?
+        assert ws.inspect(action.tool, action.path, "", action.start_line)? == "pub fn main() {}\n"
+    }
+}
+
+test "failed range requests never authorize edits and empty files can still be read" {
+    provide { std.sys.MemFs() } {
+        std.sys.write_text("/a.blood", "x")?
+        std.sys.write_text("/empty.blood", "")?
+        let ws = Workspace { cwd: "/", permission: "workspace" }
+        for line in [0u64, 9999u64] {
+            let page: Option<str> = try ws.inspect("read_file", "a.blood", "", line)
+            assert page.is_none()
+            let edit: Option<str> = try ws.change(Action { tool: "edit_file", path: "a.blood", old: "x", value: "y" })
+            assert edit.is_none()
+        }
+        assert std.sys.Fs.read_text("/a.blood")? == "x"
+        assert ws.inspect("read_file", "empty.blood")? == ""
+        assert ws.reads.contains("/empty.blood")
+    }
+}

@@ -1,0 +1,179 @@
+/// The only artifact allowed into inference is this text GGUF.
+namespace micro_hct
+
+pub const MODEL: str = "Qwen3.5-4B-Blood-Coding-Agent-Q4_K_M.gguf"
+pub const REPO: str = "S4MPL3BI4S/Qwen3.5-4B-Blood-Coding-Agent-GGUF"
+pub const SHA256: str = "0e9ce5f768bc12b33639871930cc6669dfd0532d612f4172e770af96c89076e8"
+pub const SIZE: u64 = 2741249088u64
+pub const RELEASE: str = "b12774"
+pub const LABEL: str = "Qwen 3.5 4B · Q4_K_M"
+
+@derive(std.Show)
+pub struct Problem { pub msg: str }
+
+pub struct Config {
+    pub home: str,
+    pub data: str,
+    pub state: str,
+    pub layers: str,
+    pub ctx: u64,
+    pub permission: str,
+    pub offline: bool,
+}
+
+pub fn config() -> Config needs { std.sys.Env } fails { Problem } {
+    let home = std.sys.home_dir() ?? ""
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? "${home}/.local/share"
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? "${home}/.local/state"
+    let layers = std.sys.Env.var("MICRO_HCT_GPU_LAYERS") ?? "auto"
+    let ctx = std.num.parse_u64(std.sys.Env.var("MICRO_HCT_CTX") ?? "8192") ?? 0u64
+    let permission = std.sys.Env.var("MICRO_HCT_PERMISSION") ?? "workspace"
+    if ctx < 4096u64 || ctx > 131072u64 {
+        fail Problem { msg: "MICRO_HCT_CTX must be between 4096 and 131072." }
+    }
+    if layers != "auto" && (std.num.parse_u64(layers) ?? 1000u64) > 999u64 {
+        fail Problem { msg: "MICRO_HCT_GPU_LAYERS must be auto or a layer count." }
+    }
+    if permission != "workspace" && permission != "read-only" && permission != "trusted" {
+        fail Problem { msg: "MICRO_HCT_PERMISSION must be read-only, workspace or trusted." }
+    }
+    Config { home, data: "${data}/micro-hct", state: "${state}/micro-hct", layers, ctx, permission,
+        offline: std.sys.Env.var("MICRO_HCT_OFFLINE") == .Some("1") }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn runtime_path(cfg: Config) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("MICRO_HCT_LLAMA") is .Some(path) {
+        return std.sys.which(path, .BinaryOnly)
+    }
+    if std.sys.which("llama-completion", .BinaryOnly) is .Some(path) { return .Some(path) }
+    for base in ["${cfg.data}/${RELEASE}", "${cfg.home}/SYN-Coder/.vendor/llama.cpp/current",
+                  "${cfg.home}/.local/share/syn-coder/.vendor/llama.cpp/current"] {
+        let path = "${base}/llama-completion"
+        if exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+pub fn model_path(cfg: Config) -> str needs { std.sys.Fs } {
+    let cached = "${cfg.data}/models/${MODEL}"
+    let lm = "${cfg.home}/.lmstudio/models/${REPO}/${MODEL}"
+    if !exists(cached) && exists(lm) { lm } else { cached }
+}
+
+priv fn run_setup(program: str, args: Vec<str>, progress: bool = false) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if progress { cmd.stderr = .Inherit }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail Problem { msg: "Cannot run ${program} (${kind})." }
+    }
+    if out.status != .Code(0u8) {
+        fail Problem { msg: "${program} failed. ${out.stderr.trim()}" }
+    }
+    out.stdout.trim()
+}
+
+priv fn verify(path: str, expected: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let result = if std.sys.which("sha256sum", .BinaryOnly).is_some() {
+        run_setup("sha256sum", [path.clone()])?
+    } else {
+        run_setup("shasum", ["-a", "256", path.clone()])?
+    }
+    if expected.len() != 64u64 || !result.starts_with("${expected} ") {
+        fail Problem { msg: "SHA-256 mismatch for ${path}. Refusing to load it." }
+    }
+}
+
+priv fn fetch(url: str, file: str) needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.eprintln("Downloading ${url}")
+    let _ = run_setup("curl", ["-q", "--proto", "=https", "--proto-redir", "=https", "-fL", "--retry", "3",
+        "--progress-bar", "-C", "-", "-o", file.clone(), url.clone()], true)?
+}
+
+pub fn verify_model(path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Problem } {
+    if std.sys.Fs.stat(path)?.len != SIZE {
+        fail Problem { msg: "Wrong GGUF size for ${path}. Expected ${SIZE} bytes." }
+    }
+    verify(path, SHA256)?
+}
+
+pub fn ensure_model(cfg: Config) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let path = model_path(cfg)
+    if !exists(path) {
+        if cfg.offline { fail Problem { msg: "Offline. Missing ${path}" } }
+        std.sys.Fs.make_dir_all("${cfg.data}/models")?
+        let lock = std.sys.Fs.lock_path(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        if !exists(path) {
+            let tmp = "${path}.partial"
+            if !exists(tmp) || std.sys.Fs.stat(tmp)?.len < SIZE {
+                fetch("https://huggingface.co/${REPO}/resolve/main/${MODEL}", tmp)?
+            }
+            try { verify_model(tmp)? } catch {
+                Problem { msg } => {
+                    std.sys.Fs.remove(tmp)?
+                    fail Problem { msg }
+                },
+                _ => ?,
+            }
+            std.sys.Fs.rename(tmp, path)?
+            return path
+        }
+    }
+    verify_model(path)?
+    path
+}
+
+priv fn release_digest(metadata: str, asset: str) -> str fails { std.json.Bad } {
+    let assets = std.json.Cursor.new(metadata).field("assets")?
+    loop {
+        let .Some(item) = assets.next_elem()? else { return "" }
+        if item.field("name")?.as_str()? == asset {
+            let digest = item.field("digest")?.as_str()?
+            if digest.starts_with("sha256:") { return digest[7u64..digest.len()].clone() }
+            return ""
+        }
+    }
+}
+
+pub fn ensure_runtime(cfg: Config) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    if runtime_path(cfg) is .Some(path) { return path }
+    if cfg.offline || std.sys.Env.var("MICRO_HCT_LLAMA").is_some() {
+        fail Problem { msg: "Cannot find llama-completion. Set MICRO_HCT_LLAMA to its executable." }
+    }
+    let os = run_setup("uname", ["-s"])?
+    let cpu = run_setup("uname", ["-m"])?
+    let platform = if os == "Linux" { "ubuntu" } else if os == "Darwin" { "macos" } else {
+        fail Problem { msg: "Install llama-completion on ${os}." }
+    }
+    let arch = if cpu == "x86_64" { "x64" } else if cpu == "arm64" || cpu == "aarch64" { "arm64" } else {
+        fail Problem { msg: "Install llama-completion for ${cpu}." }
+    }
+    let asset = "llama-${RELEASE}-bin-${platform}-${arch}.tar.gz"
+    let dir = "${cfg.data}/${RELEASE}"
+    let bin = "${dir}/llama-completion"
+    std.sys.Fs.make_dir_all(cfg.data)?
+    let lock = std.sys.Fs.lock_path(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if exists(bin) { return bin }
+    let metadata = run_setup("curl", ["-q", "-fsSL", "--proto", "=https",
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${RELEASE}"])?
+    let digest = release_digest(metadata, asset) catch { std.json.Bad { .. } => fail Problem { msg: "Invalid GitHub release metadata for ${asset}." } }
+    if digest.len() != 64u64 { fail Problem { msg: "No GitHub digest for ${asset}. Install llama-completion manually." } }
+    let archive = "${cfg.data}/${asset}.partial"
+    fetch("https://github.com/ggml-org/llama.cpp/releases/download/${RELEASE}/${asset}", archive)?
+    defer { let _ = try std.sys.Fs.remove(archive) }
+    verify(archive, digest)?
+    let tmp = "${dir}.unpacking"
+    if exists(tmp) { std.sys.Fs.remove_tree(tmp)? }
+    std.sys.Fs.create_dir(tmp)?
+    let _ = run_setup("tar", ["-xzf", archive.clone(), "--strip-components=1", "-C", tmp.clone()])?
+    if !exists("${tmp}/llama-completion") { fail Problem { msg: "Runtime archive is missing llama-completion." } }
+    std.sys.Fs.rename(tmp, dir)?
+    bin
+}
+

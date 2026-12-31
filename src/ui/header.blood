@@ -1,0 +1,174 @@
+/// Launch art and the scroll region used by interactive terminals.
+namespace micro_hct.ui
+
+pub const BANNER: str = r#"██▄  ▄██ ██████ ▄████▄ █████▄ ▄████▄    ██  ██ ▄████▄ ██████
+██▀██▀██   ██   ██  ▀▀ ██  ██ ██  ██    ██  ██ ██  ▀▀   ██
+██ ▀▀ ██   ██   ██     █████▀ ██  ██ ▀▀ ██████ ██       ██
+██    ██   ██   ██  ▄▄ ██ ▀██ ██  ██    ██  ██ ██  ▄▄   ██
+██    ██ ██████ ▀████▀ ██  ██ ▀████▀    ██  ██ ▀████▀   ██
+ ▀▌    ▀    ▐     ▀     ▌   ▀    ▐       ▀   ▌    ▀     ▐"#
+
+// Each block is one terminal cell, even though it takes three UTF-8 bytes.
+pub fn banner_width() -> u64 {
+    std.text.str_width(BANNER.lines_views()[0u64])
+}
+
+priv const RED_ROWS: [str; 6] = [
+    "\x1b[1;38;2;255;82;90m", "\x1b[1;38;2;255;63;74m",
+    "\x1b[1;38;2;249;45;61m", "\x1b[1;38;2;234;34;52m",
+    "\x1b[1;38;2;213;26;46m", "\x1b[38;2;180;24;42m",
+]
+
+// Changing the margins also homes the cursor. Save and restore its position
+// so the next shell prompt appears below the last line of the session.
+priv const RESET_MARGINS: str = "\x1b7\x1b[r\x1b8\x1b[0m"
+
+@derive(Copy)
+pub struct LaunchHeader {
+    pub cols: u64 = 0u64,
+    pub rows: u64 = 0u64,
+    pub pinned_rows: u64 = 0u64,
+    pub guarded: bool = false,
+    priv last_check: u64 = 0u64,
+}
+
+priv fn terminal_size() -> (u64, u64) needs { std.sys.Tty } {
+    let stdout = std.os.from_raw(1i32)
+    defer { let _ = std.os.into_raw(move stdout) }
+    let size = std.sys.Tty.winsize(stdout) catch { std.sys.IoError { .. } => return (0u64, 0u64) }
+    (size.cols.to_u64(), size.rows.to_u64())
+}
+
+priv fn supports_margins() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) || !color_enabled() {
+        return false
+    }
+    let term = std.text.ascii_lower_str(std.sys.Env.var("TERM") ?? "")
+    for family in ["xterm", "screen", "tmux", "rxvt", "alacritty", "foot", "kitty", "ghostty", "wezterm", "linux", "vt100", "vt220"] {
+        if term == family || term.starts_with("${family}-") {
+            return true
+        }
+    }
+    false
+}
+
+/// Only reserve rows if the runtime can undo the margins on signals as well as normal exit.
+pub fn LaunchHeader.start(pin_header: bool) -> LaunchHeader needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.os.ExitCleanup } {
+    let (cols, rows) = terminal_size()
+    let guarded = if pin_header && cols > 0u64 && rows > 0u64 && supports_margins() {
+        try { let _ = std.os.ExitCleanup.register(1i32, RESET_MARGINS, -1i32, 1i32)?; true } catch {
+            std.os.Errno { .. } => false
+        }
+    } else { false }
+    let header = LaunchHeader { cols, rows, guarded }
+    header.draw(false)
+    header
+}
+
+pub fn LaunchHeader.finish(h: LaunchHeader) needs { std.os.ExitCleanup } {
+    if h.guarded {
+        let _ = if h.pinned_rows > 0u64 { std.os.ExitCleanup.finish() } else { std.os.ExitCleanup.clear() }
+    }
+}
+
+/// Large windows get the full wordmark. Keep the tagline readable in small splits.
+pub fn banner_text(cols: u64, rows: u64) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let width = banner_width()
+    let version = "v${VERSION}"
+    let pad = if cols == 0u64 || cols >= width + 3u64 { "  " } else { "" }
+    let out: str = ""
+    if (cols == 0u64 || cols > width) && (rows == 0u64 || rows >= 22u64) {
+        let lines = BANNER.lines_views()
+        let enabled = color_enabled()
+        for i in 0u64..lines.len() {
+            out.push(pad)
+            append_styled(mut out, RED_ROWS[i], lines[i], enabled)
+            out.push("\n")
+        }
+        let gap = repeat_str(" ", width - TAGLINE.len() - version.len())
+        out.push("\n${pad}${strong(TAGLINE)}${gap}${muted(version)}\n")
+        out.push("${pad}${border(repeat_str("─", width))}")
+    } else {
+        out.push("${pad}${accent("Micro-HCT")}  ${muted(version)}")
+        if cols > pad.len() + 19u64 + version.len() + TAGLINE.len() {
+            out.push("   ${border("│")}   ${primary(TAGLINE)}")
+        } else {
+            out.push("\n${primary(TAGLINE)}")
+        }
+    }
+    out
+}
+
+priv fn LaunchHeader.draw(mut h: LaunchHeader, resizing: bool) needs { std.sys.Env, std.sys.Stdio } {
+    let old = h.pinned_rows
+    if !h.guarded || h.cols <= TAGLINE.len() || h.rows < 14u64 {
+        if old > 0u64 { write_out_quiet(RESET_MARGINS) }
+        h.pinned_rows = 0u64
+        if !resizing { write_out_quiet("${banner_text(h.cols, h.rows)}\n") }
+        return
+    }
+
+    let banner = banner_text(h.cols, h.rows)
+    h.pinned_rows = std.text.count(banner, "\n") + 1u64
+    let first = h.pinned_rows + 1u64
+    let margins = "\x1b[${first};${h.rows}r"
+    if !resizing {
+        write_out_quiet("\x1b[2J\x1b[H${banner}${margins}\x1b[${first};1H")
+        return
+    }
+
+    // Restore full margins for the redraw. Erase only the old/new header,
+    // leaving the work below intact. Moving up then down with full margins
+    // clamps the saved cursor to the first work row if the header grew.
+    let erase = std.num.max<u64>(old, h.pinned_rows)
+    let redraw = "\x1b7\x1b[r\x1b[${erase};1H\x1b[2K\x1b[1J\x1b[H${banner}\x1b8"
+    let clamp = "\x1b[${h.pinned_rows}A\x1b[${h.pinned_rows}B"
+    write_out_quiet("${redraw}${clamp}\x1b7${margins}\x1b8")
+}
+
+pub fn LaunchHeader.clear_work(h: LaunchHeader) needs { std.sys.Env, std.sys.Stdio } {
+    if h.pinned_rows > 0u64 {
+        write_out_quiet("\x1b[${h.pinned_rows + 1u64};1H\x1b[J")
+    } else if supports_margins() {
+        // In the unpinned REPL the banner may have scrolled off the screen.
+        write_out_quiet("\x1b[2J\x1b[H${banner_text(h.cols, h.rows)}\n")
+    }
+}
+
+/// A resize can silently reset terminal margins. Refresh at input boundaries
+/// and during long replies, with no polling task while the session is idle.
+pub fn LaunchHeader.refresh(mut h: LaunchHeader, streaming: bool = false) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    // Unpinned prompts also adapt to the current width. They need no stream polling.
+    if !h.guarded && (streaming || !std.sys.Stdio.is_tty(1i32)) { return }
+    let now = std.perf.now_ns()
+    if streaming && now - h.last_check < 100_000_000u64 { return }
+    h.last_check = now
+    let (cols, rows) = terminal_size()
+    if cols != h.cols || rows != h.rows {
+        h.cols = cols
+        h.rows = rows
+        h.draw(true)
+    }
+}
+
+test "pinning installs, resizes and removes terminal margins without clearing completed work" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let h = LaunchHeader { cols: 80u64, rows: 24u64, guarded: true }
+        h.draw(false)
+        assert h.pinned_rows == 9u64
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("\x1b[10;24r\x1b[10;1H")
+        std.sys.Stdio.Capture.clear_stdout()
+        h.cols = 40u64
+        h.draw(true)
+        let redraw = std.sys.Stdio.Capture.stdout_text()?
+        assert h.pinned_rows == 2u64 && redraw.contains("\x1b[3;24r")
+        assert !redraw.contains("\x1b[2J")
+        std.sys.Stdio.Capture.clear_stdout()
+        h.rows = 13u64
+        h.draw(true)
+        assert h.pinned_rows == 0u64
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\x1b[r")
+    }
+}
+pub fn LaunchHeader.none() -> LaunchHeader { LaunchHeader {} }

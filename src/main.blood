@@ -1,0 +1,141 @@
+namespace micro_hct
+
+pub const USAGE: str = r#"Micro-HCT  ·  a microhematocrit local code for Blood
+
+  micro-hct [chat] [--workspace DIR] [--resume JOURNAL]
+  micro-hct run [--workspace DIR] [--resume JOURNAL] [--prompt TEXT | TEXT | -]
+  micro-hct doctor | status | menu | model install | runtime install
+  micro-hct --version | --help
+
+Qwen 3.5 4B Blood Coding Agent is selected and loaded automatically.
+Type /menu in chat. A headless run reads stdin when its task is omitted."#
+
+pub struct Options {
+    pub command: str = "chat",
+    pub workspace: str = ".",
+    pub resume: str = "",
+    pub prompt: str = "",
+}
+
+pub fn parse(args: Vec<str>) -> Options fails { Problem } {
+    let opts = Options {}
+    let i = 0u64
+    if args.is_empty() { return opts }
+    if args[0u64] != "--workspace" {
+        opts.command = args[0u64].clone()
+        i += 1u64
+    }
+    match opts.command {
+        "chat" | "run" => {},
+        "model" | "runtime" => {
+            if args.len() == 2u64 && args[1u64] == "install" { return opts }
+            fail Problem { msg: USAGE }
+        },
+        "--version" | "-V" | "--help" | "-h" | "menu" | "status" | "doctor" => {
+            if args.len() == 1u64 { return opts }
+            fail Problem { msg: USAGE }
+        },
+        _ => fail Problem { msg: USAGE },
+    }
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--workspace" || arg == "--prompt" || arg == "--resume" {
+            i += 1u64
+            if i == args.len() || args[i].starts_with("--") { fail Problem { msg: "Missing value for ${arg}" } }
+            if arg == "--workspace" { opts.workspace = args[i].clone() }
+            else if arg == "--resume" { opts.resume = args[i].clone() }
+            else if opts.command == "run" && opts.prompt.is_empty() { opts.prompt = args[i].clone() }
+            else { fail Problem { msg: USAGE } }
+        } else if opts.command == "run" && opts.prompt.is_empty() && !arg.starts_with("--") {
+            opts.prompt = arg.clone()
+        } else { fail Problem { msg: "Unknown argument ${arg}\n${USAGE}" } }
+        i += 1u64
+    }
+    opts
+}
+
+priv fn status(cfg: Config, verify_files: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let path = model_path(cfg)
+    let bin = runtime_path(cfg)
+    let available = exists(path)
+    micro_hct.ui.print_text("Micro-HCT ${micro_hct.ui.VERSION}\n${REPO}\nGGUF  ${path}\nRuntime  ${bin ?? "missing"}\nContext  ${cfg.ctx}  ·  ${cfg.permission}")
+    if !verify_files { return 0u8 }
+    if !available || bin.is_none() { fail Problem { msg: "Missing local files. Start chat to install automatically." } }
+    verify_model(path)?
+    let runtime = std.sys.command(bin ?? "")
+    runtime.args = ["--version"]
+    if std.sys.Process.run_status(runtime)?.status != .Code(0u8) { fail Problem { msg: "llama-completion failed its version check." } }
+    micro_hct.ui.print_success("GGUF SHA-256 verified · runtime available")
+    0u8
+}
+
+priv fn start(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.FsSys, std.os.ExitCleanup, std.os.Libc }
+    fails { std.sys.IoError, Problem } {
+    if opts.command == "--help" || opts.command == "-h" { micro_hct.ui.print_text(USAGE); return 0u8 }
+    if opts.command == "--version" || opts.command == "-V" {
+        micro_hct.ui.print_text("Micro-HCT ${micro_hct.ui.VERSION}")
+        return 0u8
+    }
+    let cfg = config()?
+    if opts.command == "status" || opts.command == "doctor" { return status(cfg, opts.command == "doctor")? }
+    if opts.command == "model" { micro_hct.ui.print_text(ensure_model(cfg)?); return 0u8 }
+    if opts.command == "runtime" { micro_hct.ui.print_text(ensure_runtime(cfg)?); return 0u8 }
+    let cwd = directory(std.sys.cwd()?, opts.workspace)?
+    let interactive = opts.command == "chat"
+    let context = if opts.resume.is_empty() { "" } else { restore_context(opts.resume, cwd)? }
+    let pending = opts.prompt.clone()
+    if opts.command == "run" {
+        if pending.is_empty() && !context.is_empty() { pending = "Continue the saved Blood task after checking the current state." }
+        if pending.is_empty() || pending == "-" { pending = micro_hct.ui.read_all_stdin().trim() }
+        if pending.is_empty() { fail Problem { msg: "Supply a Blood coding task." } }
+    }
+    let header = if interactive || opts.command == "menu" {
+        micro_hct.ui.LaunchHeader.start(std.sys.Env.var("MICRO_HCT_PIN_HEADER") != .Some("false"))
+    } else { micro_hct.ui.LaunchHeader.none() }
+    defer header.finish()
+    if interactive || opts.command == "menu" { menu(cwd, cfg.permission, header.cols) }
+    if opts.command == "menu" { return 0u8 }
+
+    if interactive { micro_hct.ui.print_info("  Verifying ${MODEL} …") }
+    let bin = ensure_runtime(cfg)?
+    let model = ensure_model(cfg)?
+    let log = journal(cfg) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Session directory unavailable. Continuing without a journal.")
+            ""
+        }
+    }
+    let s = Session { context, ws: Workspace { cwd, permission: cfg.permission.clone() }, interactive, log, pending,
+        reader: micro_hct.ui.StdinReader.new() }
+    s.record("workspace", s.ws.cwd)
+    let cmd = model_command(cfg, bin, model)
+    loop {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let _ = receive(mut child, .Loading, interactive)?
+        if !interactive {
+            let task = s.pending.clone()
+            let answer = s.task(mut child, task) catch {
+                Problem { msg } => return s.report(msg, true),
+                std.sys.IoError { kind, path } => return s.report("${kind} at ${path}", true),
+            }
+            return s.report(answer, false)
+        }
+        if !s.chat(mut child, mut header, cfg)? { break }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.ExitCleanup, std.os.Libc } {
+        std.sys.Process.ignore_sigpipe()
+        let opts = parse(std.os.args()) catch {
+            Problem { msg } => { std.sys.Stdio.eprintln(msg); return 2u8 }
+        }
+        start(opts) catch {
+            Problem { msg } => { micro_hct.ui.print_error(msg); 1u8 },
+            std.sys.IoError { kind, path } => { micro_hct.ui.print_error("${kind} at ${path}"); 1u8 },
+        }
+    }
+}

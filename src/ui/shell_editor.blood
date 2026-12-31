@@ -1,0 +1,363 @@
+/// Raw-mode chat and shell line editor with bash-style Tab completion and command history.
+namespace micro_hct.ui
+
+priv fn prev_char_boundary(s: str, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let i = pos - 1u64
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn next_char_boundary(s: str, pos: u64) -> u64 {
+    if pos >= s.len() { return s.len() }
+    let dec = std.text.decode_char(s, pos)
+    pos + dec.len
+}
+
+priv fn insert_at(s: str, pos: u64, text: str) -> (str, u64) {
+    let before = s[0u64..pos]
+    let after = s[pos..s.len()]
+    ("${before}${text}${after}", pos + text.len())
+}
+
+priv fn delete_prev_word(s: str, pos: u64) -> (str, u64) {
+    let i = pos
+    while i > 0u64 && (s.byte(i - 1u64) == ' ' || s.byte(i - 1u64) == '\t') {
+        i -= 1u64
+    }
+    while i > 0u64 && s.byte(i - 1u64) != ' ' && s.byte(i - 1u64) != '\t' {
+        i = prev_char_boundary(s, i)
+    }
+    ("${s[0u64..i]}${s[pos..s.len()]}", i)
+}
+
+priv fn redraw_shell_line(prompt_prefix: str, line: str, cursor: u64) needs { std.sys.Stdio } {
+    let tail_cols = std.text.str_width(line[cursor..line.len()])
+    let out = "\r\x1b[2K${prompt_prefix}${line}"
+    if tail_cols > 0u64 {
+        out.push("\x1b[${tail_cols}D")
+    }
+    write_out_quiet(out)
+}
+
+/// Format completion candidates in aligned columns matching bash's candidate list.
+pub fn format_completion_columns(candidates: Vec<str>, max_cols: u64) -> str {
+    if candidates.is_empty() { return "" }
+    let width_limit = if max_cols < 20u64 { 80u64 } else { max_cols - 2u64 }
+    let max_item: u64 = 0u64
+    for c in candidates {
+        let w = std.text.str_width(c)
+        if w > max_item { max_item = w }
+    }
+    let col_w = max_item + 2u64
+    let per_row = if col_w >= width_limit { 1u64 } else { width_limit / col_w }
+    let rows: Vec<str> = []
+    let row: str = ""
+    let col: u64 = 0u64
+    for idx in 0u64..candidates.len() {
+        let item = candidates[idx]
+        if col > 0u64 && col >= per_row {
+            rows.push(row)
+            row = ""
+            col = 0u64
+        }
+        row.push(item)
+        col += 1u64
+        if col < per_row && idx + 1u64 < candidates.len() {
+            let pad = col_w - std.text.str_width(item)
+            row.push(repeat_str(" ", pad))
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row)
+    }
+    std.text.join(rows, "\r\n")
+}
+
+priv fn read_shell_line_raw(
+    prompt_prefix: str,
+    cwd: str,
+    cols: u64,
+    history: Vec<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    let stdin = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => return .None }
+    defer {
+        let _ok: bool = try { std.sys.Tty.restore(stdin, saved)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let line: str = ""
+    let cursor: u64 = 0u64
+    let hist_idx: u64 = history.len()
+    let saved_draft: str = ""
+    let pending = std.bytes.Bytes.new()
+
+    loop {
+        if pending.is_empty() {
+            let got = try { std.sys.Stdio.read_in_max(mut pending, 32u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0u64 {
+                return if line.is_empty() { .None } else { .Some(line) }
+            }
+        }
+        let b = pending.view_of()[0u64]
+
+        // Enter (CR or LF)
+        if b == 13u8 || b == 10u8 {
+            pending.consume(1u64)
+            write_out_quiet("\r\n")
+            return .Some(line)
+        }
+
+        // Ctrl+C: cancel current shell line cleanly without quitting Micro-HCT
+        if b == 3u8 {
+            pending.consume(1u64)
+            write_out_quiet("^C\r\n")
+            return .Some("")
+        }
+
+        // Ctrl+D: EOF on empty line, delete-at-cursor otherwise
+        if b == 4u8 {
+            pending.consume(1u64)
+            if line.is_empty() {
+                write_out_quiet("\r\n")
+                return .None
+            }
+            if cursor < line.len() {
+                let next = next_char_boundary(line, cursor)
+                line = "${line[0u64..cursor]}${line[next..line.len()]}"
+                redraw_shell_line(prompt_prefix, line, cursor)
+            }
+            continue
+        }
+
+        // Tab: bash-style completion in the prompt
+        if b == 9u8 {
+            pending.consume(1u64)
+            let comp = micro_hct.complete_shell_line(line, cursor, cwd)
+            if comp.changed {
+                line = comp.line
+                cursor = comp.cursor
+                redraw_shell_line(prompt_prefix, line, cursor)
+            } else if !comp.candidates.is_empty() {
+                let grid = format_completion_columns(comp.candidates, cols)
+                write_out_quiet("\r\n${muted(grid)}\r\n")
+                redraw_shell_line(prompt_prefix, line, cursor)
+            } else {
+                write_out_quiet("\x07")
+            }
+            continue
+        }
+
+        // Backspace (DEL 0x7F or BS 0x08)
+        if b == 127u8 || b == 8u8 {
+            pending.consume(1u64)
+            if cursor > 0u64 {
+                let prev = prev_char_boundary(line, cursor)
+                line = "${line[0u64..prev]}${line[cursor..line.len()]}"
+                cursor = prev
+                redraw_shell_line(prompt_prefix, line, cursor)
+            }
+            continue
+        }
+
+        // Ctrl+A (Home) / Ctrl+E (End)
+        if b == 1u8 {
+            pending.consume(1u64)
+            cursor = 0u64
+            redraw_shell_line(prompt_prefix, line, cursor)
+            continue
+        }
+        if b == 5u8 {
+            pending.consume(1u64)
+            cursor = line.len()
+            redraw_shell_line(prompt_prefix, line, cursor)
+            continue
+        }
+
+        // Ctrl+U (kill before cursor) / Ctrl+K (kill after cursor) / Ctrl+W (delete prev word)
+        if b == 21u8 {
+            pending.consume(1u64)
+            line = line[cursor..line.len()].clone()
+            cursor = 0u64
+            redraw_shell_line(prompt_prefix, line, cursor)
+            continue
+        }
+        if b == 11u8 {
+            pending.consume(1u64)
+            line = line[0u64..cursor].clone()
+            redraw_shell_line(prompt_prefix, line, cursor)
+            continue
+        }
+        if b == 23u8 {
+            pending.consume(1u64)
+            let (next_line, next_cur) = delete_prev_word(line, cursor)
+            line = next_line
+            cursor = next_cur
+            redraw_shell_line(prompt_prefix, line, cursor)
+            continue
+        }
+
+        // ANSI Escape sequences (arrows, Home, End, Delete; consume full CSI so no stray bytes leak)
+        if b == 27u8 {
+            pending.consume(1u64)
+            if pending.is_empty() {
+                let _ = try { std.sys.Stdio.read_in_max(mut pending, 16u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            }
+            if !pending.is_empty() && (pending.view_of()[0u64] == '[' || pending.view_of()[0u64] == 'O') {
+                let intro = pending.view_of()[0u64]
+                pending.consume(1u64)
+                if intro == 'O' {
+                    if pending.is_empty() {
+                        let _ = try { std.sys.Stdio.read_in_max(mut pending, 8u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                    }
+                    if !pending.is_empty() {
+                        let code = pending.view_of()[0u64]
+                        pending.consume(1u64)
+                        if code == 'H' {
+                            cursor = 0u64
+                            redraw_shell_line(prompt_prefix, line, cursor)
+                        } else if code == 'F' {
+                            cursor = line.len()
+                            redraw_shell_line(prompt_prefix, line, cursor)
+                        }
+                    }
+                } else {
+                    let params: str = ""
+                    let final_byte: u8 = 0u8
+                    let steps: u64 = 0u64
+                    while steps < 32u64 {
+                        if pending.is_empty() {
+                            let got = try { std.sys.Stdio.read_in_max(mut pending, 16u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if got == 0u64 { break }
+                        }
+                        let ch_b = pending.view_of()[0u64]
+                        pending.consume(1u64)
+                        steps += 1u64
+                        if ch_b >= 0x40u8 && ch_b <= 0x7Eu8 {
+                            final_byte = ch_b
+                            break
+                        }
+                        if ch_b >= 0x20u8 && ch_b <= 0x3Fu8 {
+                            params.push(std.text.from_utf8_lossy([ch_b]))
+                        }
+                    }
+                    if final_byte == 'D' {
+                        cursor = prev_char_boundary(line, cursor)
+                        redraw_shell_line(prompt_prefix, line, cursor)
+                    } else if final_byte == 'C' {
+                        cursor = next_char_boundary(line, cursor)
+                        redraw_shell_line(prompt_prefix, line, cursor)
+                    } else if final_byte == 'A' {
+                        if !history.is_empty() && hist_idx > 0u64 {
+                            if hist_idx == history.len() { saved_draft = line.clone() }
+                            hist_idx -= 1u64
+                            line = history[hist_idx].clone()
+                            cursor = line.len()
+                            redraw_shell_line(prompt_prefix, line, cursor)
+                        }
+                    } else if final_byte == 'B' {
+                        if hist_idx < history.len() {
+                            hist_idx += 1u64
+                            line = if hist_idx == history.len() { saved_draft.clone() } else { history[hist_idx].clone() }
+                            cursor = line.len()
+                            redraw_shell_line(prompt_prefix, line, cursor)
+                        }
+                    } else if final_byte == 'H' || (final_byte == '~' && (params == "1" || params == "7")) {
+                        cursor = 0u64
+                        redraw_shell_line(prompt_prefix, line, cursor)
+                    } else if final_byte == 'F' || (final_byte == '~' && (params == "4" || params == "8")) {
+                        cursor = line.len()
+                        redraw_shell_line(prompt_prefix, line, cursor)
+                    } else if final_byte == '~' && params == "3" {
+                        if cursor < line.len() {
+                            let next = next_char_boundary(line, cursor)
+                            line = "${line[0u64..cursor]}${line[next..line.len()]}"
+                            redraw_shell_line(prompt_prefix, line, cursor)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        // Ignore other control bytes (< 0x20)
+        if b < 32u8 {
+            pending.consume(1u64)
+            continue
+        }
+
+        // Printable ASCII or multi-byte UTF-8 scalar
+        let need: u64 = if b < 0x80u8 { 1u64 }
+            else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        while pending.len() < need {
+            let got = try { std.sys.Stdio.read_in_max(mut pending, need - pending.len())? } catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0u64 { break }
+        }
+        let take = if pending.len() < need { pending.len() } else { need }
+        let ch = std.text.from_utf8_lossy(pending.view_of()[0u64..take])
+        pending.consume(take)
+        let (next_line, next_cur) = insert_at(line, cursor, ch)
+        line = next_line
+        cursor = next_cur
+        redraw_shell_line(prompt_prefix, line, cursor)
+    }
+}
+
+/// Framed interactive prompt with bash-style Tab completion and arrow history.
+/// Uses raw terminal mode only when stdin and stdout are TTYs; otherwise falls back to `StdinReader`.
+pub fn read_prompt(
+    mut reader: StdinReader,
+    mut header: LaunchHeader,
+    model_id: str,
+    permission: str,
+    shell: bool,
+    context_used: u64,
+    context_budget: u64,
+    cwd: str,
+    cwd_display: str,
+    history: Vec<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    header.refresh()
+    let ring = format_context_ring(context_used, context_budget)
+    let status = prompt_status(if shell { "SHELL" } else { "BLOOD" }, model_id, permission, header.cols, ring, cwd_display)
+    let label = if shell { "sh> " } else { "You [${fit_label(cwd_display, 24u64)}]> " }
+    let prompt_prefix = "${border("│ ")}${accent(label)}"
+    write_out_quiet("${status}\n${prompt_prefix}")
+
+    let use_raw = std.sys.Stdio.is_tty(0i32) && color_enabled()
+    let first_opt: Option<str> = if use_raw {
+        read_shell_line_raw(prompt_prefix, cwd, header.cols, history)
+    } else {
+        reader.read_line()
+    }
+    let .Some(first) = first_opt else { return .None }
+
+    let combined: str = ""
+    let line = first
+    while line.ends_with("\\") {
+        header.refresh()
+        combined.push(line[0u64..(line.len() - 1u64)])
+        combined.push("\n")
+        let cont_prefix = border("│  .. ")
+        write_out_quiet(cont_prefix)
+        let next_opt: Option<str> = if use_raw {
+            read_shell_line_raw(cont_prefix, cwd, header.cols, history)
+        } else {
+            reader.read_line()
+        }
+        line = next_opt ?? ""
+    }
+    header.refresh()
+    let cols = header.cols
+    let width = if cols == 0u64 || cols >= 74u64 { 72u64 } else if cols > 2u64 { cols - 2u64 } else { 0u64 }
+    write_out_quiet("${border("╰${repeat_str("─", width)}")}\n")
+    if combined.is_empty() { return .Some(line) }
+    combined.push(line)
+    .Some(combined)
+}

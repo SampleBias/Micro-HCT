@@ -1,0 +1,156 @@
+namespace micro_hct
+
+@derive(std.Json)
+pub struct Report {
+    pub status: str,
+    pub answer: str,
+    pub changes: Vec<str>,
+    pub checks: Vec<str>,
+    pub session: str,
+}
+
+@derive(std.Json)
+pub struct Event {
+    pub role: str,
+    pub text: str,
+}
+
+pub struct Session {
+    pub ws: Workspace,
+    pub interactive: bool,
+    pub log: str,
+    pub used: u64 = 0u64,
+    pub context: str = "",
+    pub pending: str = "",
+    pub history: Vec<str> = [],
+    pub shell: bool = false,
+    pub reader: micro_hct.ui.StdinReader,
+}
+
+pub fn Session.record(mut s: Session, role: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    s.used += 8u64 + text.len() / 3u64
+    if s.log.is_empty() { return }
+    let event = Event { role: role.clone(), text: text.clone() }
+    try {
+        let fd = std.sys.Fs.open(s.log, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${std.json.encode(event)}\n")?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Session journal unavailable. Continuing without saving.")
+            s.log = ""
+        }
+    }
+}
+
+pub fn journal(cfg: Config) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${cfg.state}/sessions"
+    std.sys.Fs.make_dir_all(dir)?
+    let file = "${dir}/${std.sys.Process.pid()}-${std.perf.now_ns()}.jsonl"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 384u32)?
+    std.sys.Fs.close(move fd)?
+    file
+}
+
+pub fn Workspace.gate(mut ws: Workspace, gate: str, user: bool) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    if !user && (ws.permission == "read-only" || ((gate == "test" || gate == "build") && ws.permission != "trusted")) {
+        fail Problem { msg: "This session does not allow that Blood command." }
+    }
+    if gate != "check" && gate != "lint" && gate != "test" && gate != "build" {
+        fail Problem { msg: "Choose check, lint, test or build." }
+    }
+    let cmd = std.sys.command("blood")
+    cmd.cwd = ws.cwd.clone()
+    cmd.args = [gate.clone()]
+    cmd.timeout_ns = 180_000_000_000u64
+    let out = std.sys.Process.run_status(cmd) catch {
+        err => {
+            ws.checks.push("blood ${gate} failed")
+            fail err
+        }
+    }
+    let status = if out.status == .Code(0u8) { "passed" } else { "failed" }
+    ws.checks.push("blood ${gate} ${status}")
+    "blood ${gate} ${status}\n${clip("${out.stdout}${out.stderr}", 4000u64)}"
+}
+
+priv fn Workspace.perform(mut ws: Workspace, action: Action) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    match action.tool {
+        "read_file" | "list_directory" => ws.inspect(action.tool, action.path, "", action.start_line)?,
+        "search_code" => ws.inspect(action.tool, ".", action.value)?,
+        "create_file" | "edit_file" => ws.change(action)?,
+        "blood" => ws.gate(action.value, false)?,
+        _ => fail Problem { msg: "Unknown tool." },
+    }
+}
+
+pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.os.Libc }
+    fails { std.sys.IoError, Problem } {
+    let input = if s.context.is_empty() { task.clone() } else { "${s.context}\nTask: ${task}" }
+    s.context = ""
+    s.record("user", input)
+    let previous = ""
+    for _ in 0u64..16u64 {
+        child.write_all(input_line(input))?
+        let raw = receive(mut child, .Reply, s.interactive)?
+        let action = decode_action(raw) catch {
+            std.json.Bad { .. } => fail Problem { msg: "Invalid JSON from Qwen. No tool was run for this reply." },
+            _ => ?,
+        }
+        if action.tool == "answer" {
+            s.record("assistant", action.value)
+            if action.value.trim().is_empty() { fail Problem { msg: "Empty answer from Qwen." } }
+            return action.value
+        }
+        if raw == previous { fail Problem { msg: "Qwen repeated the same tool call. Stopped to avoid a loop." } }
+        previous = raw.clone()
+        s.record("call", raw)
+        if s.interactive {
+            let label = if action.tool == "blood" || action.tool == "search_code" { action.value.clone() } else { action.path.clone() }
+            micro_hct.ui.write_out_quiet("  ${micro_hct.ui.accent("› ${action.tool}")}  ${micro_hct.ui.muted(clip(label, 96u64))}\n")
+        }
+        let result = s.ws.perform(action) catch {
+            Problem { msg } => "Error: ${msg}",
+            std.sys.IoError { kind, path } => "Error: ${kind} at ${path}",
+        }
+        if s.interactive && result.starts_with("Error:") { micro_hct.ui.print_warning(result) }
+        if s.interactive && action.tool == "blood" { micro_hct.ui.print_info(result) }
+        s.record("tool", result)
+        input = "Tool result: ${result}"
+    }
+    fail Problem { msg: "Reached the 16-step task limit." }
+}
+
+pub fn Session.report(s: Session, answer: str, error: bool) -> u8 needs { std.sys.Stdio } {
+    let failed = false
+    for check in s.ws.checks { if check.ends_with(" failed") { failed = true } }
+    let status = if error { "error" } else if failed { "check_failed" } else if s.ws.changed.is_empty() { "completed" } else { "completed_unverified" }
+    let report = Report { status, answer: answer.clone(), changes: s.ws.changed.clone(), checks: s.ws.checks.clone(), session: s.log.clone() }
+    micro_hct.ui.write_out_quiet("${std.json.encode(report)}\n")
+    if error || failed { 1u8 } else { 0u8 }
+}
+
+
+/// Resume only the most recent conversation in the same workspace. Tool results
+/// are evidence from a previous run and do not authorize any edits.
+pub fn restore_context(path: str, cwd: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4_000_000u64)?
+    let text = data.to_str() catch { std.Malformed { .. } => fail Problem { msg: "Invalid session encoding." } }
+    let workspace = ""
+    let history = ""
+    for line in text.lines_views() {
+        let event = std.json.decode<Event>(line.to_owned()) catch {
+            std.json.Bad { .. } => fail Problem { msg: "Invalid session journal." }
+        }
+        if event.role == "workspace" {
+            workspace = event.text.clone()
+            history = ""
+        } else if event.role == "user" || event.role == "assistant" {
+            history.push("${event.role}: ${event.text}\n")
+        }
+    }
+    if workspace != cwd { fail Problem { msg: "Session workspace differs. Use --workspace ${workspace}" } }
+    let cut = if history.len() > 4000u64 { history.floor_char_boundary(history.len() - 4000u64) } else { 0u64 }
+    "Previous conversation. Re-read files before editing.\n${history[cut..history.len()]}"
+}

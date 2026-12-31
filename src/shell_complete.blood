@@ -1,0 +1,495 @@
+/// Bash-style Tab completion for Micro-HCT's interactive shell mode (`!`).
+namespace micro_hct
+
+@derive(std.Eq)
+pub struct ShellCompletion {
+    pub line: str,
+    pub cursor: u64,
+    pub changed: bool,
+    pub candidates: Vec<str> = [],
+}
+
+@derive(Copy, std.Eq)
+priv enum QuoteMode {
+    None,
+    Single,
+    Double,
+}
+
+priv struct ActiveToken {
+    start: u64,
+    end: u64,
+    raw: str,
+    unescaped: str,
+    quote: QuoteMode,
+    command: str,
+    is_command_position: bool,
+}
+
+priv const SHELL_BUILTINS: [str; 15] = [
+    "cd", "exit", "pwd", "echo", "export", "unset", "set", "alias",
+    "which", "type", "true", "false", "clear", "pushd", "rmdir",
+]
+
+priv fn is_dir_only_command(cmd: str) -> bool {
+    cmd == "cd" || cmd == "/cd" || cmd == "!cd" || cmd == "pushd" || cmd == "rmdir"
+}
+
+priv fn is_cmd_separator_byte(b: u8) -> bool {
+    b == ';' || b == '|' || b == '&'
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Unquote and unescape a single shell word (supports `'...'`, `"..."`, and `\x` escapes).
+pub fn unquote_shell_word(raw: str) -> str {
+    let out: str = ""
+    let q = QuoteMode.None
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if q is .Single {
+            if b == '\'' {
+                q = .None
+                i += 1u64
+            } else {
+                let dec = std.text.decode_char(raw, i)
+                out.push(raw[i..(i + dec.len)])
+                i += dec.len
+            }
+        } else if q is .Double {
+            if b == '"' {
+                q = .None
+                i += 1u64
+            } else if b == '\\' && i + 1u64 < raw.len() {
+                let next = raw.byte(i + 1u64)
+                if next == '"' || next == '\\' || next == '$' || next == '`' {
+                    out.push(raw[(i + 1u64)..(i + 2u64)])
+                    i += 2u64
+                } else {
+                    out.push("\\")
+                    i += 1u64
+                }
+            } else {
+                let dec = std.text.decode_char(raw, i)
+                out.push(raw[i..(i + dec.len)])
+                i += dec.len
+            }
+        } else {
+            if b == '\'' {
+                q = .Single
+                i += 1u64
+            } else if b == '"' {
+                q = .Double
+                i += 1u64
+            } else if b == '\\' && i + 1u64 < raw.len() {
+                let dec = std.text.decode_char(raw, i + 1u64)
+                out.push(raw[(i + 1u64)..(i + 1u64 + dec.len)])
+                i += 1u64 + dec.len
+            } else {
+                let dec = std.text.decode_char(raw, i)
+                out.push(raw[i..(i + dec.len)])
+                i += dec.len
+            }
+        }
+    }
+    out
+}
+
+priv fn escape_shell_word(text: str, quote: QuoteMode) -> str {
+    if quote is .Single {
+        return text.replace("'", "'\\''")
+    }
+    if quote is .Double {
+        let out: str = ""
+        let i: u64 = 0u64
+        while i < text.len() {
+            let b = text.byte(i)
+            if b == '"' || b == '\\' || b == '$' || b == '`' {
+                out.push("\\")
+            }
+            let dec = std.text.decode_char(text, i)
+            out.push(text[i..(i + dec.len)])
+            i += dec.len
+        }
+        return out
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\\' || b == '"' || b == '\'' || b == '(' || b == ')' || b == '&' || b == ';' || b == '|' || b == '<' || b == '>' || b == '$' || b == '`' || b == '*' || b == '?' || b == '[' || b == ']' {
+            out.push("\\")
+        }
+        let dec = std.text.decode_char(text, i)
+        out.push(text[i..(i + dec.len)])
+        i += dec.len
+    }
+    out
+}
+
+/// Locate the active token ending at `cursor` and the command name for its pipeline segment.
+priv fn analyze_token_at_cursor(line: str, cursor: u64) -> ActiveToken {
+    let clamped = if cursor > line.len() { line.len() } else { cursor }
+    let prefix = line[0u64..clamped]
+
+    let words: Vec<(u64, u64, str, QuoteMode)> = []
+    let seg_start_word: u64 = 0u64
+    let i: u64 = 0u64
+    let in_word: bool = false
+    let word_start: u64 = 0u64
+    let q = QuoteMode.None
+    let word_quote = QuoteMode.None
+
+    while i < prefix.len() {
+        let b = prefix.byte(i)
+        if q is .Single {
+            if b == '\'' { q = .None }
+            i += 1u64
+            continue
+        }
+        if q is .Double {
+            if b == '\\' && i + 1u64 < prefix.len() {
+                i += 2u64
+                continue
+            }
+            if b == '"' { q = .None }
+            i += 1u64
+            continue
+        }
+        if b == '\\' && i + 1u64 < prefix.len() {
+            if !in_word {
+                in_word = true
+                word_start = i
+                word_quote = .None
+            }
+            i += 2u64
+            continue
+        }
+        if is_space_byte(b) {
+            if in_word {
+                words.push((word_start, i, prefix[word_start..i].clone(), word_quote))
+                in_word = false
+            }
+            i += 1u64
+            continue
+        }
+        if is_cmd_separator_byte(b) {
+            if in_word {
+                words.push((word_start, i, prefix[word_start..i].clone(), word_quote))
+                in_word = false
+            }
+            seg_start_word = words.len()
+            i += 1u64
+            continue
+        }
+        if !in_word {
+            in_word = true
+            word_start = i
+            word_quote = if b == '\'' { .Single } else if b == '"' { .Double } else { .None }
+        }
+        if b == '\'' {
+            q = .Single
+        } else if b == '"' {
+            q = .Double
+        }
+        i += 1u64
+    }
+
+    if in_word {
+        let raw = prefix[word_start..clamped].clone()
+        let active_quote = if !(q is .None) { q } else { word_quote }
+        let is_cmd = words.len() == seg_start_word
+        let cmd_name = if is_cmd {
+            unquote_shell_word(raw)
+        } else {
+            let (_, _, first_raw, _) = words[seg_start_word]
+            unquote_shell_word(first_raw)
+        }
+        return ActiveToken {
+            start: word_start,
+            end: clamped,
+            raw: raw.clone(),
+            unescaped: unquote_shell_word(raw),
+            quote: active_quote,
+            command: cmd_name,
+            is_command_position: is_cmd,
+        }
+    }
+
+    let is_cmd = words.len() == seg_start_word
+    let cmd_name = if is_cmd {
+        ""
+    } else {
+        let (_, _, first_raw, _) = words[seg_start_word]
+        unquote_shell_word(first_raw)
+    }
+    ActiveToken {
+        start: clamped,
+        end: clamped,
+        raw: "",
+        unescaped: "",
+        quote: .None,
+        command: cmd_name,
+        is_command_position: is_cmd,
+    }
+}
+
+priv fn longest_common_prefix(items: Vec<str>) -> str {
+    if items.is_empty() {
+        return ""
+    }
+    let first = items[0u64]
+    let len = first.len()
+    for idx in 1u64..items.len() {
+        let other = items[idx]
+        let limit = if other.len() < len { other.len() } else { len }
+        let common: u64 = 0u64
+        while common < limit && first.byte(common) == other.byte(common) {
+            common += 1u64
+        }
+        len = first.floor_char_boundary(common)
+        if len == 0u64 {
+            return ""
+        }
+    }
+    first[0u64..len].clone()
+}
+
+priv fn split_path_prefix(token: str) -> (str, str) {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..token.len() {
+        if token.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) => (token[0u64..(pos + 1u64)].clone(), token[(pos + 1u64)..token.len()].clone()),
+        .None => ("", token.clone()),
+    }
+}
+
+priv fn resolve_search_dir(cwd: str, dir_prefix: str) -> Option<str> needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    if dir_prefix.is_empty() {
+        return .Some(cwd.clone())
+    }
+    if dir_prefix == "~/" {
+        return std.sys.home_dir()
+    }
+    if dir_prefix.starts_with("~/") {
+        let .Some(home) = std.sys.home_dir() else { return .None }
+        let tail = dir_prefix[2u64..dir_prefix.len()].clone()
+        return .Some(std.path.normalize(std.path.join_in(flavor, home, tail)))
+    }
+    if std.path.is_abs_in(flavor, dir_prefix) {
+        return .Some(std.path.normalize(dir_prefix))
+    }
+    .Some(std.path.normalize(std.path.join_in(flavor, cwd, dir_prefix)))
+}
+
+priv struct MatchItem {
+    full_value: str,
+    display: str,
+    is_dir: bool,
+}
+
+priv fn safe_candidate(name: str) -> bool {
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn collect_path_matches(
+    cwd: str,
+    token: str,
+    dirs_only: bool,
+) -> Vec<MatchItem> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<MatchItem> = []
+    let flavor = std.path.host_flavor()
+
+    // `~` alone completes to `~/`.
+    if token == "~" {
+        if std.sys.home_dir().is_some() {
+            out.push(MatchItem { full_value: "~/", display: "~/", is_dir: true })
+        }
+        return out
+    }
+    if token == "." || token == ".." {
+        let val = "${token}/"
+        out.push(MatchItem { full_value: val.clone(), display: val, is_dir: true })
+        return out
+    }
+
+    let (dir_prefix, leaf_prefix) = split_path_prefix(token)
+    let .Some(search_dir) = resolve_search_dir(cwd, dir_prefix) else { return out }
+
+    let children = std.sys.Fs.list(search_dir) catch { std.sys.IoError { .. } => return out }
+    let show_hidden = leaf_prefix.starts_with(".")
+
+    for child in children {
+        if !show_hidden && child.name.starts_with(".") {
+            continue
+        }
+        if !child.name.starts_with(leaf_prefix) || !safe_candidate(child.name) {
+            continue
+        }
+        let full = std.path.join_in(flavor, search_dir, child.name)
+        let is_dir: bool = match child.kind {
+            .Dir => true,
+            .Symlink => {
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+                match st_opt {
+                    .Some(st) => st.kind is .Dir,
+                    .None => false,
+                }
+            }
+            _ => false,
+        }
+        if dirs_only && !is_dir {
+            continue
+        }
+        let suffix = if is_dir { "/" } else { "" }
+        let full_val = "${dir_prefix}${child.name}${suffix}"
+        let disp = "${child.name}${suffix}"
+        out.push(MatchItem { full_value: full_val, display: disp, is_dir })
+    }
+    out.sort_by { a, b => a.display.cmp(b.display) }
+    out
+}
+
+priv fn collect_command_matches(prefix: str) -> Vec<MatchItem> needs { std.sys.Env, std.sys.Fs } {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<MatchItem> = []
+    let flavor = std.path.host_flavor()
+
+    for b in SHELL_BUILTINS {
+        if b.starts_with(prefix) && !seen.contains(b) {
+            seen.insert(b.clone(), true)
+            out.push(MatchItem { full_value: b.clone(), display: b.clone(), is_dir: false })
+        }
+    }
+
+    if std.sys.Env.var("PATH") is .Some(raw_path) && !raw_path.is_empty() {
+        for dir in std.path.split_paths(raw_path) {
+            if dir.is_empty() { continue }
+            let children = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+            for child in children {
+                if !child.name.starts_with(prefix) || seen.contains(child.name) || !safe_candidate(child.name) {
+                    continue
+                }
+                let full = std.path.join_in(flavor, dir, child.name)
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+                let .Some(st) = st_opt else { continue }
+                if !(st.kind is .File) { continue }
+                // Accept host executables (mode & 0111 != 0) and virtual MemFs files (mode == 0).
+                if st.mode != 0u16 && (st.mode & 73u16) == 0u16 {
+                    continue
+                }
+                seen.insert(child.name.clone(), true)
+                out.push(MatchItem { full_value: child.name.clone(), display: child.name.clone(), is_dir: false })
+            }
+        }
+    }
+    out.sort_by { a, b => a.display.cmp(b.display) }
+    out
+}
+
+priv fn format_replacement(value: str, quote: QuoteMode, add_space: bool, close_quote: bool) -> str {
+    let escaped = escape_shell_word(value, quote)
+    let out: str = match quote {
+        .Single => "'${escaped}",
+        .Double => "\"${escaped}",
+        .None => escaped,
+    }
+    if close_quote {
+        match quote {
+            .Single => out.push("'"),
+            .Double => out.push("\""),
+            .None => {}
+        }
+    }
+    if add_space {
+        out.push(" ")
+    }
+    out
+}
+
+/// Complete the shell command line at `cursor` using bash-like Tab rules:
+/// - `cd`/`pushd`/`rmdir` complete directories only (adding trailing `/` with no space so Tab drills deeper).
+/// - Command position without `/` completes shell builtins and `$PATH` executables.
+/// - All other arguments complete files and directories (directories get `/`, unique files/commands get trailing space).
+/// - Multiple matches extend to the longest common prefix; if already at LCP, returns the sorted candidates to display.
+pub fn complete_shell_line(
+    line: str,
+    cursor: u64,
+    cwd: str,
+) -> ShellCompletion needs { std.sys.Env, std.sys.Fs } {
+    let clamped = if cursor > line.len() { line.len() } else { cursor }
+    let tok = analyze_token_at_cursor(line, clamped)
+
+    let complete_cmd = tok.is_command_position
+        && !tok.unescaped.is_empty()
+        && !tok.unescaped.contains("/")
+        && !tok.unescaped.starts_with(".")
+        && !tok.unescaped.starts_with("~")
+
+    let matches: Vec<MatchItem> = if complete_cmd {
+        collect_command_matches(tok.unescaped)
+    } else {
+        let dirs_only = !tok.is_command_position && is_dir_only_command(tok.command)
+        collect_path_matches(cwd, tok.unescaped, dirs_only)
+    }
+
+    if matches.is_empty() {
+        return ShellCompletion { line: line.clone(), cursor: clamped, changed: false }
+    }
+
+    let before = line[0u64..tok.start].clone()
+    let after = line[tok.end..line.len()].clone()
+    let already_spaced = !after.is_empty() && is_space_byte(after.byte(0u64))
+
+    if matches.len() == 1u64 {
+        let m = matches[0u64]
+        let add_space = !m.is_dir && !already_spaced
+        let close_quote = !m.is_dir && !(tok.quote is .None)
+        let rep = format_replacement(m.full_value, tok.quote, add_space, close_quote)
+        let new_line = "${before}${rep}${after}"
+        let new_cursor = before.len() + rep.len()
+        let changed = new_line != line || new_cursor != clamped
+        return ShellCompletion {
+            line: new_line,
+            cursor: new_cursor,
+            changed,
+        }
+    }
+
+    let values: Vec<str> = Vec.with_capacity(matches.len())
+    let displays: Vec<str> = Vec.with_capacity(matches.len())
+    for m in matches {
+        values.push(m.full_value.clone())
+        displays.push(m.display.clone())
+    }
+    let lcp = longest_common_prefix(values)
+    if lcp.len() > tok.unescaped.len() {
+        let rep = format_replacement(lcp, tok.quote, false, false)
+        let new_line = "${before}${rep}${after}"
+        let new_cursor = before.len() + rep.len()
+        return ShellCompletion {
+            line: new_line,
+            cursor: new_cursor,
+            changed: true,
+        }
+    }
+
+    ShellCompletion {
+        line: line.clone(),
+        cursor: clamped,
+        changed: false,
+        candidates: displays,
+    }
+}

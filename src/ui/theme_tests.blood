@@ -1,0 +1,165 @@
+namespace micro_hct.ui
+
+test "filled launch art, exact tagline and version stay inside 60 cells" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert TAGLINE == "a microhematocrit local code for Blood"
+        assert BANNER.contains("█████▄") && BANNER.contains("▀▌")
+        assert banner_width() == 60u64
+        let banner = banner_text(80u64, 24u64)
+        assert banner.contains("38;2;255;82;90m")
+        let lines = strip_ansi(banner).lines()
+        assert lines.len() == 9u64
+        for row in lines {
+            assert std.text.str_width(row) <= 62u64
+        }
+        assert lines[7u64].contains(TAGLINE) && lines[7u64].ends_with("v${VERSION}")
+        let small = strip_ansi(banner_text(45u64, 19u64))
+        assert small == "Micro-HCT  v${VERSION}\n${TAGLINE}"
+    }
+}
+
+test "palette uses red, white and grey and honors plain terminals and redirects" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert accent("title") == "title"
+        std.sys.Stdio.Capture.set_tty(true)
+        let styled = accent("Micro-HCT")
+        assert styled.starts_with(ESC_ACCENT) && styled.ends_with(ESC_RESET)
+        assert strip_ansi(styled) == "Micro-HCT"
+        assert primary("prose").starts_with(ESC_TEXT)
+        assert strong("title").starts_with(ESC_STRONG)
+        assert muted("details").starts_with(ESC_MUTED)
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert accent("plain") == "plain"
+        std.sys.Env.Test.set("TERM", "xterm")
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert !banner_text(80u64, 24u64).contains("\x1b")
+    }
+}
+
+test "context ring and token formatting" {
+    assert format_tokens_short(500u64) == "500"
+    assert format_tokens_short(1_300u64) == "1.3k"
+    assert format_tokens_short(36_000u64) == "36.0k"
+    assert format_tokens_short(1_500_000u64) == "1.5M"
+    let ring = format_context_ring(18_000u64, 36_000u64)
+    assert ring.contains("●●●●○○○○")
+    assert ring.contains("50.0%")
+    assert ring.contains("~18.0k / 36.0k tok")
+}
+
+test "pinned header fits both the full and compact window without wrapping" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        for cols in 39u64..101u64 {
+            for rows in [14u64, 22u64, 33u64] {
+                let rendered = strip_ansi(banner_text(cols, rows))
+                assert rendered.contains(TAGLINE)
+                let lines = rendered.lines()
+                assert lines.len() + 12u64 <= rows
+                for line in lines {
+                    assert std.text.str_width(line) < cols
+                }
+            }
+        }
+        let h = LaunchHeader { cols: 80u64, rows: 24u64, pinned_rows: 9u64, guarded: true }
+        h.clear_work()
+        assert std.sys.Stdio.Capture.stdout_text()? == "\x1b[10;1H\x1b[J"
+    }
+}
+
+test "clear redraws an unpinned banner only in a capable interactive terminal" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let h = LaunchHeader { cols: 80u64, rows: 24u64 }
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        h.clear_work()
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        std.sys.Stdio.Capture.set_tty(true)
+        h.clear_work()
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.starts_with("\x1b[2J\x1b[H") && output.contains(TAGLINE)
+        assert !output.contains("\x1b[10;24r")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        h.clear_work()
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "Markdown distinguishes titles, prose, emphasis, inline and fenced code" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let md = MarkdownStream.new()
+        assert md.render_line("# Heading").contains(ESC_ACCENT)
+        assert md.render_line("## Subtitle") == accent("Subtitle")
+        let styled = md.render_line("Text **bold** and `inline`.")
+        assert styled.contains(ESC_TEXT) && styled.contains(ESC_STRONG) && styled.contains(ESC_CODE)
+        assert strip_ansi(styled) == "Text bold and inline."
+        assert md.render_line("> secondary").contains(ESC_MUTED)
+        assert md.render_line("```blood").contains(ESC_BORDER)
+        assert strip_ansi(md.render_line("**literal**")) == "│ **literal**"
+        assert strip_ansi(md.render_line("```")).starts_with("└")
+        assert !md.in_code_fence
+    }
+}
+
+test "chunked reply streams plain text now and handles split markup, CRLF and UTF-8" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let md = MarkdownStream.new()
+        md.push_chunk("Héllo 世")
+        assert strip_ansi(std.sys.Stdio.Capture.stdout_text()?) == "Héllo 世"
+        md.push_chunk("界 *")
+        md.push_chunk("*bold*")
+        md.push_chunk("* and `code`\r")
+        md.push_chunk("\n# Tit")
+        md.push_chunk("le\n``")
+        md.push_chunk("`blood\n  let 名 = \"🩸\"")
+        md.finish()
+        let result = strip_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        assert result.starts_with("Héllo 世界 bold and code\n▌ Title\n┌─ blood")
+        assert result.contains("│   let 名 = \"🩸\"\n└")
+        assert !md.in_code_fence
+        assert md.pending_line.is_empty()
+    }
+}
+
+test "replies starting with markup stream before newline and keep only unfinished text" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let md = MarkdownStream.new()
+        md.push_chunk("**A")
+        md.push_chunk("nswer*")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        md.push_chunk("* is `rea")
+        assert strip_ansi(std.sys.Stdio.Capture.stdout_text()?) == "Answer is "
+        assert md.pending_line == "`rea"
+        md.push_chunk("dy` now")
+        assert strip_ansi(std.sys.Stdio.Capture.stdout_text()?) == "Answer is ready now"
+        assert md.pending_line.is_empty()
+        md.push_chunk("\n- item\n```blood\n  let x = 42")
+        assert strip_ansi(std.sys.Stdio.Capture.stdout_text()?).ends_with("│   let x = 42")
+        md.finish()
+    }
+}
+
+test "Markdown text is independent of the provider chunk boundary" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let text = "# Title\n**Yes** 🩸 and `ok`\n---\n***  \n> quote\n```blood\n    名 **raw**\n```\n- list * item\n*x\n**unclosed"
+        let whole = MarkdownStream.new()
+        whole.push_chunk(text)
+        whole.finish()
+        let expected = strip_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        for split in 0u64..text.len() {
+            if !text.is_char_boundary(split) { continue }
+            std.sys.Stdio.Capture.clear_stdout()
+            let md = MarkdownStream.new()
+            md.push_chunk(text[0u64..split])
+            md.push_chunk(text[split..text.len()])
+            md.finish()
+            assert strip_ansi(std.sys.Stdio.Capture.stdout_text()?) == expected
+        }
+    }
+}
+

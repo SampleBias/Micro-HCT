@@ -1,0 +1,84 @@
+/// Framed interactive prompt, status bar, and portable stdin line/stream readers.
+namespace micro_hct.ui
+
+/// Read all remaining bytes from stdin (used by headless `micro_hct run` when task is piped).
+pub fn read_all_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            break
+        }
+        if buf.len() > 2_000_000u64 {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Scan each line once, including UTF-8 characters split across input buffers.
+pub struct StdinReader {
+    lines: std.io.StdinLineReader,
+}
+
+pub fn StdinReader.new() -> StdinReader {
+    StdinReader { lines: std.io.StdinLineReader.new(std.io.Options { max_line_bytes: std.u64.MAX }) }
+}
+
+pub fn StdinReader.read_line(mut r: StdinReader) -> Option<str> needs { std.sys.Stdio } {
+    let next = r.lines.next_line_bytes() catch {
+        std.sys.IoError { .. } | std.io.TooLong { .. } => return .None
+    }
+    let .Some(line) = next else { return .None }
+    .Some(std.text.from_utf8_lossy(line.view_of()))
+}
+
+pub fn prompt_line(mut reader: StdinReader, label: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${accent(label)} ")
+    reader.read_line()
+}
+
+pub fn fit_label(label: str, width: u64) -> str {
+    if std.text.str_width(label) <= width {
+        return label.clone()
+    }
+    let used = 0u64
+    let i = 0u64
+    while i < label.len() {
+        let end = label.next_grapheme(i)
+        used += std.text.grapheme_width(label[i..end])
+        if used >= width { break }
+        i = end
+    }
+    "${label[0u64..i]}…"
+}
+
+/// Drop optional fields as the window shrinks. Widths exclude styling and
+/// leave the last column clear so a terminal never wraps the prompt frame.
+pub fn prompt_status(mode: str, model: str, thinking: str, cols: u64, ring: str, cwd: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let limit = if cols == 0u64 { 120u64 } else { cols - 1u64 }
+    let sep = border(" │ ")
+    let status = "${border("╭─ ")}${accent(mode)}"
+    let used = 3u64 + std.text.str_width(mode)
+    if used + 4u64 >= limit { return status }
+    let name = fit_label(model, limit - used - 3u64)
+    status.push("${sep}${strong(name)}")
+    used += 3u64 + std.text.str_width(name)
+    for field in [thinking.clone(), ring.clone(), cwd.clone()] {
+        let width = std.text.str_width(field) + 3u64
+        if used + width <= limit {
+            status.push("${sep}${muted(field)}")
+            used += width
+        } else if field == ring {
+            let end = ring.find("  ~") catch { std.NotFound { .. } => ring.len() }
+            let short = ring[0u64..end].clone()
+            let size = std.text.str_width(short) + 3u64
+            if used + size <= limit {
+                status.push("${sep}${muted(short)}")
+                used += size
+            }
+        }
+    }
+    status
+}
+
