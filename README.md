@@ -2,6 +2,8 @@
 
 **a microhematocrit local code for Blood**
 
+![Micro-HCT’s red terminal menu with the Qwen 3.5 4B Blood Coding Agent selected](assets/micro-hct-menu.png)
+
 Micro-HCT is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood). It keeps Syndicoder’s menu, project navigation, file tools and one-shot runs. Its single model is the [Qwen 3.5 4B Blood Coding Agent](https://huggingface.co/S4MPL3BI4S/Qwen3.5-4B-Blood-Coding-Agent-GGUF). The red header, prompt, and Markdown rendering follow Blood Bath.
 
 ## Start
