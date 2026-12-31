@@ -26,6 +26,7 @@ done
 printf '%s' "$prefix"
 while IFS= read line; do
   case "$line" in
+    'oversized reply'*) printf -v result '{"tool":"answer","text":"%128000s"}' x ;;
     'Tool result: namespace demo'*) if [[ ${EDIT_TEST:-0} != 1 ]]; then
         result='{"tool":"answer","text":"Loaded Blood source."}'
       else
@@ -84,6 +85,9 @@ grep -q '"status":"completed"' "$scratch/report"
 [[ $(wc -l <"$LOG") == 4 ]]
 export MICRO_HCT_OFFLINE=1
 "$bin" doctor
+# Even a complete reply can cross the size limit in the final read.
+if "$bin" run "oversized reply" >"$scratch/oversized"; then exit 1; fi
+grep -q 'Model response exceeded its size limit' "$scratch/oversized"
 printf '/pwd\n/status\n/add src\n/menu\nexit\n' | "$bin" >"$scratch/chat"
 grep -q 'Attached src' "$scratch/chat"
 grep -q 'auto-selected' "$scratch/chat"

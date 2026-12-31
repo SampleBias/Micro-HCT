@@ -21,3 +21,17 @@ grep -qF '42u8' "$work/src/main.blood"
 grep -qF 'blood check passed' "$work/report"
 (cd "$work" && blood check)
 echo "Live Blood edit passed."
+
+# Check successive interactive turns in a single Qwen process. Chat can recover
+# from an error and still exit zero, so check the journal as well.
+export XDG_STATE_HOME="$work/chat-state"
+printf 'hello\nhi\nbuild be a game\nexit\n' |
+  "$root/micro-hct" chat --workspace "$work" >"$work/chat" 2>&1
+log=("$XDG_STATE_HOME"/micro-hct/sessions/*.jsonl)
+if [[ $(grep -c '"role":"assistant"' "${log[0]}") != 3 ]] ||
+   grep -q '"role":"call"' "${log[0]}" ||
+   [[ $(grep -c 'Qwen 3.5 ready' "$work/chat") != 1 ]]; then
+  cat "$work/chat" >&2
+  exit 1
+fi
+echo "Live chat passed."

@@ -22,6 +22,19 @@ test "only the Blood GGUF is selected and CLI has no model or provider override"
     assert (try parse(["--provider", "other"])).is_err()
 }
 
+test "interactive tool input cannot exhaust a shared prediction budget" {
+    provide { std.sys.Env.Test } {
+        let cfg = config()?
+        let cmd = model_command(cfg, "llama-completion", MODEL)
+        let budget: Option<str> = .None
+        for i in 0u64..cmd.args.len() {
+            if cmd.args[i] == "-n" { budget = cmd.args.get_cloned(i + 1u64) }
+        }
+        assert budget == .Some("-1")
+        assert cmd.args.contains("--interactive-first")
+    }
+}
+
 test "Syndicoder run flags, workspace, and resume" {
     let opts = parse(["run", "--workspace", "test project", "--prompt", "fix main", "--resume", "session.jsonl"])?
     assert opts.command == "run" && opts.workspace == "test project"
