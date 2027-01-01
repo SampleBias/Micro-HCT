@@ -1,6 +1,6 @@
 # Micro-HCT
 
-**a microhematocrit local code for Blood**
+**a microhematocrit local code agent harness for Blood**
 
 ![Micro-HCT’s red terminal menu with the Qwen 3.5 4B Blood Coding Agent selected](assets/micro-hct-menu.png)
 
