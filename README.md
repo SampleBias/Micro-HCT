@@ -6,9 +6,20 @@
 
 Micro-HCT is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood). It has a menu, project navigation, file tools and one-shot runs. Its single model is the [Qwen 3.5 4B Blood Coding Agent](https://huggingface.co/S4MPL3BI4S/Qwen3.5-4B-Blood-Coding-Agent-GGUF). The red header, prompt, and Markdown rendering follow the Big Blood Brother, Blood Bath.
 
+## Version history
+
+| Micro-HCT | Date | Blood | Changes |
+| --- | --- | --- | --- |
+| [v0.1.1](https://github.com/SampleBias/Micro-HCT/tree/v0.1.1) | 2027-01-01 | 0.0.30 | Pinned the compiler and `ansi` to the same Blood release. Updated terminal sizing and keyboard input for the new `std.os.Libc` requirement. |
+| [0.1.0](https://github.com/SampleBias/Micro-HCT/tree/f48589c9d6d89c7c5e6d51bae421cbbb550e0845) | 2026-12-31 | 0.0.28 | Initial Blood port with local Qwen chat, file tools and one-shot runs. |
+
+Run `./start-micro-hct.sh --version` to check your Micro-HCT version. Starting with v0.1.1, [Git tags](https://github.com/SampleBias/Micro-HCT/tags) follow `vMAJOR.MINOR.PATCH`. Fixes and Blood compatibility updates increment the patch number.
+
 ## Start
 
-Use Blood 0.0.28, Clang 16 or newer, LLD, Bash, curl, tar, and sha256sum or shasum. Automatic runtime installation targets Linux and macOS on x86-64 and ARM64. The Linux x86-64 build has been exercised locally.
+Micro-HCT pins [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) in `package.blood`. If you already have Blood, run `blood toolchain install 0.0.30` to install this version alongside your default.
+
+The build needs LLD and Clang 16+ on x86-64. On Linux and macOS ARM64, use Clang 18+ or Apple Clang 17+. The launcher and automatic runtime installer also use Bash, curl, tar, and sha256sum or shasum. Automatic runtime installation targets Linux and macOS on x86-64 and ARM64. The Linux x86-64 build has been exercised locally.
 
 ```bash
 ./start-micro-hct.sh --workspace /path/to/blood-project

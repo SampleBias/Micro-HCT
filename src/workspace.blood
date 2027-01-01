@@ -165,7 +165,7 @@ pub fn Workspace.inspect(mut ws: Workspace, tool: str, name: str, query: str = "
 }
 
 pub fn Workspace.change(mut ws: Workspace, action: Action) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let Action { tool, path: name, value: content, old } = action.clone()
+    let Action { tool, path: name, value: content, old, .. } = action.clone()
     if ws.permission == "read-only" { fail Problem { msg: "Read-only session." } }
     let path = ws.resolve(name)?
     if !source(std.path.file_name(path) ?? "") { fail Problem { msg: "Only .blood files and package.lock can be written." } }

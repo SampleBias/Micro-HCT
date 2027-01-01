@@ -1,10 +1,11 @@
 Package {
     name: "micro_hct"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "micro_hct.main"
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "ansi", source: .Blood }
     ]
+    toolchain: "0.0.30"
 }

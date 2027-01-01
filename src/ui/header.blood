@@ -32,7 +32,7 @@ pub struct LaunchHeader {
     priv last_check: u64 = 0u64,
 }
 
-priv fn terminal_size() -> (u64, u64) needs { std.sys.Tty } {
+priv fn terminal_size() -> (u64, u64) needs { std.sys.Tty, std.os.Libc } {
     let stdout = std.os.from_raw(1i32)
     defer { let _ = std.os.into_raw(move stdout) }
     let size = std.sys.Tty.winsize(stdout) catch { std.sys.IoError { .. } => return (0u64, 0u64) }
@@ -53,7 +53,7 @@ priv fn supports_margins() -> bool needs { std.sys.Env, std.sys.Stdio } {
 }
 
 /// Only reserve rows if the runtime can undo the margins on signals as well as normal exit.
-pub fn LaunchHeader.start(pin_header: bool) -> LaunchHeader needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.os.ExitCleanup } {
+pub fn LaunchHeader.start(pin_header: bool) -> LaunchHeader needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.os.ExitCleanup, std.os.Libc } {
     let (cols, rows) = terminal_size()
     let guarded = if pin_header && cols > 0u64 && rows > 0u64 && supports_margins() {
         try { let _ = std.os.ExitCleanup.register(1i32, RESET_MARGINS, -1i32, 1i32)?; true } catch {
@@ -137,7 +137,7 @@ pub fn LaunchHeader.clear_work(h: LaunchHeader) needs { std.sys.Env, std.sys.Std
 
 /// A resize can silently reset terminal margins. Refresh at input boundaries
 /// and during long replies, with no polling task while the session is idle.
-pub fn LaunchHeader.refresh(mut h: LaunchHeader, streaming: bool = false) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+pub fn LaunchHeader.refresh(mut h: LaunchHeader, streaming: bool = false) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     // Unpinned prompts also adapt to the current width. They need no stream polling.
     if !h.guarded && (streaming || !std.sys.Stdio.is_tty(1i32)) { return }
     let now = std.perf.now_ns()

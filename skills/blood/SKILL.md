@@ -25,7 +25,7 @@ Use this skill for ordinary Blood work, including changes to the compiler and st
 
 1. Iterate with `blood test -k 'test name' path/to/area_tests.blood` or the relevant project test command. Prefer sibling `*_tests.blood` files in multi-file packages. Use layers such as `std.sys.MemFs` and `std.sys.Clock.Fixed` to test I/O and time deterministically. For a seeded failure, preserve the emitted token and reproduce it with `blood test --replay TOKEN` using the matching engine when needed.
 2. Inspect test selection and results. A filter with no match exits `2`. Testing a source file selects reaching tests and can miss unused code or the executable entry. Use `blood test --list` when selection is unclear.
-3. Finish with `blood check` and `blood lint` over the affected package or workspace as required by the project. Build the relevant entry and target for changes to compiled artifacts, and exercise the normal entry point when its behavior changed. For a script without a manifest, exercise it with `blood run FILE.blood -- ARGS`. Blood 0.0.28 requires a package or store context for standalone check, lint, and test commands.
+3. Finish with `blood check` and `blood lint` over the affected package or workspace as required by the project. Build the relevant entry and target for changes to compiled artifacts, and exercise the normal entry point when its behavior changed. For a script without a manifest, exercise it with `blood run FILE.blood -- ARGS`. Blood 0.0.30 requires a package or store context for standalone check, lint, and test commands.
 
 Capture the first actionable diagnostic and recheck after fixing it. Use `blood VERB -h` and `blood guide traps` for supported options and common diagnostic causes.
 

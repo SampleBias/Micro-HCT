@@ -10,6 +10,12 @@ export PATH="$scratch/bin:/usr/bin:/bin"
 unset MICRO_HCT_LLAMA MICRO_HCT_OFFLINE MICRO_HCT_PERMISSION
 mkdir -p "$scratch"/{bin,archive/llama,project/src} "$HOME"
 cd "$scratch/project"
+version=$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$root/package.blood")
+reported=$("$bin" --version)
+if [[ -z "$version" || "$reported" != "Micro-HCT $version" ]]; then
+  echo "Version mismatch. package.blood declares '$version', --version reported '$reported'." >&2
+  exit 1
+fi
 echo 'namespace demo' >src/main.blood
 cat >"$scratch/archive/llama/llama-completion" <<'EOF'
 #!/usr/bin/env bash
@@ -89,6 +95,7 @@ export MICRO_HCT_OFFLINE=1
 if "$bin" run "oversized reply" >"$scratch/oversized"; then exit 1; fi
 grep -q 'Model response exceeded its size limit' "$scratch/oversized"
 printf '/pwd\n/status\n/add src\n/menu\nexit\n' | "$bin" >"$scratch/chat"
+grep -Fq "v$version" "$scratch/chat"
 grep -q 'Attached src' "$scratch/chat"
 grep -q 'auto-selected' "$scratch/chat"
 grep -q 'You \[project\]' "$scratch/chat"
