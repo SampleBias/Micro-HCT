@@ -21,20 +21,24 @@ pub struct Config {
     pub offline: bool,
 }
 
-pub fn config() -> Config needs { std.sys.Env } fails { Problem } {
+pub fn valid_permission(mode: str) -> bool {
+    mode == "read-only" || mode == "workspace" || mode == "trusted"
+}
+
+pub fn config(permission_override: Option<str> = .None) -> Config needs { std.sys.Env } fails { Problem } {
     let home = std.sys.home_dir() ?? ""
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? "${home}/.local/share"
     let state = std.sys.Env.var("XDG_STATE_HOME") ?? "${home}/.local/state"
     let layers = std.sys.Env.var("MICRO_HCT_GPU_LAYERS") ?? "auto"
     let ctx = std.num.parse_u64(std.sys.Env.var("MICRO_HCT_CTX") ?? "8192") ?? 0u64
-    let permission = std.sys.Env.var("MICRO_HCT_PERMISSION") ?? "workspace"
+    let permission = permission_override.clone() ?? (std.sys.Env.var("MICRO_HCT_PERMISSION") ?? "trusted")
     if ctx < 4096u64 || ctx > 131072u64 {
         fail Problem { msg: "MICRO_HCT_CTX must be between 4096 and 131072." }
     }
     if layers != "auto" && (std.num.parse_u64(layers) ?? 1000u64) > 999u64 {
         fail Problem { msg: "MICRO_HCT_GPU_LAYERS must be auto or a layer count." }
     }
-    if permission != "workspace" && permission != "read-only" && permission != "trusted" {
+    if !valid_permission(permission) {
         fail Problem { msg: "MICRO_HCT_PERMISSION must be read-only, workspace or trusted." }
     }
     Config { home, data: "${data}/micro-hct", state: "${state}/micro-hct", layers, ctx, permission,

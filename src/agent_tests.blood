@@ -35,13 +35,151 @@ test "interactive tool input cannot exhaust a shared prediction budget" {
     }
 }
 
+test "the selected permission controls both the Qwen prompt and grammar" {
+    provide { std.sys.Env.Test } {
+        assert config()?.permission == "trusted"
+        std.sys.Env.Test.set("MICRO_HCT_PERMISSION", "workspace")
+        assert config()?.permission == "workspace"
+        for mode in ["trusted", "workspace", "read-only"] {
+            let cfg = config(.Some(mode.clone()))?
+            let cmd = model_command(cfg, "llama-completion", MODEL)
+            let found = 0u64
+            for i in 0u64..cmd.args.len() {
+                if cmd.args[i] == "--grammar" || cmd.args[i] == "-p" {
+                    let spec = cmd.args[i + 1u64]
+                    assert spec.contains("read_file") && spec.contains("answer")
+                    assert spec.contains("edit_file") == (mode != "read-only")
+                    assert spec.contains("new_project") == (mode == "trusted")
+                    assert spec.contains("execute_bash_command") == (mode == "trusted")
+                    if cmd.args[i] == "--grammar" {
+                        assert spec.contains("\"build\"") == (mode == "trusted")
+                        assert spec.contains("\"check\"") == (mode != "read-only")
+                    }
+                    found += 1u64
+                }
+            }
+            assert found == 2u64
+        }
+        std.sys.Env.Test.set("MICRO_HCT_PERMISSION", "invalid")
+        assert (try config()).is_err()
+    }
+}
+
+test "trusted file tools can maintain Bash scripts and Markdown using the existing edit safeguards" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/work")?
+        let ws = Workspace { cwd: "/work", permission: "trusted" }
+        for path in ["scripts/build.sh", "README.md"] {
+            let create = Action { tool: "create_file", path: path.clone(), value: "blood check" }
+            let edit = Action { tool: "edit_file", path: path.clone(), old: "check", value: "build" }
+            let _ = ws.change(create)?
+            let stale: Option<str> = try ws.change(edit)
+            assert stale.is_none()
+            assert ws.inspect("read_file", path)? == "blood check"
+            let _ = ws.change(edit)?
+            assert ws.inspect("read_file", path)? == "blood build"
+        }
+        let results = ws.inspect("search_code", ".", "build")?
+        assert results.contains("scripts/build.sh:1: blood build") && results.contains("README.md:1: blood build")
+        ws.permission = "workspace"
+        let denied: Option<str> = try ws.change(Action { tool: "create_file", path: "demo.sh", value: "pwd" })
+        assert denied.is_none()
+    }
+}
+
 test "Syndicoder run flags, workspace, and resume" {
     let opts = parse(["run", "--workspace", "test project", "--prompt", "fix main", "--resume", "session.jsonl"])?
     assert opts.command == "run" && opts.workspace == "test project"
     assert opts.prompt == "fix main" && opts.resume == "session.jsonl"
-    assert parse([])?.command == "chat"
+    assert parse([])?.command == "agent"
+    assert parse(["chat"])?.command == "chat"
+    assert parse(["--permission", "workspace"])?.permission == .Some("workspace")
+    assert parse(["run", "--permission", "read-only", "inspect"])?.permission == .Some("read-only")
+    assert (try parse(["--permission", "any"])).is_err()
+    assert (try parse(["agent", "--permission", "workspace", "--permission", "trusted"])).is_err()
     assert (try parse(["run", "--prompt"])).is_err()
     assert (try parse(["run", "task", "second"])).is_err()
+}
+
+test "task hints distinguish direct requests, questions and instructions to leave files alone" {
+    for task in ["Hi!", "Thanks", "How do I build this?", "Can you build Blood projects?",
+                 "Build instructions only, do not run anything", "Write an example in chat for main.blood",
+                 "Please explain blood test without running it", "Write a description of Blood", "Make a game plan without code"] {
+        assert task_goals(task).is_empty()
+    }
+    assert task_goals("Please use Bash to run pwd") == [.Bash]
+    assert task_goals("run git status in Bash") == [.Bash]
+    assert task_goals("Could you please build this Blood project.") == [.Build]
+    assert task_goals("Please build this project?") == [.Build]
+    assert task_goals("Can you build this project?") == [.Build]
+    assert task_goals("Can you build the project?") == [.Build]
+    assert task_goals("Can you build it?") == [.Build]
+    assert task_goals("Can you use Bash to run pwd?") == [.Bash]
+    assert task_goals("Can you use Bash?").is_empty()
+    assert task_goals("Can you run blood test?") == [.Test]
+    assert task_goals("Use Bash to run blood build") == [.Bash, .Build]
+    assert task_goals("Run blood test and build it.") == [.Build, .Test]
+    assert task_goals("Create an app and compile it") == [.Build, .Code]
+    assert task_goals("Edit main.blood") == [.Code]
+    assert task_goals("Run blood check") == [.Check]
+    assert task_goals("blood lint") == [.Lint]
+    assert task_goals("Run blood test and report") == [.Test]
+    assert task_goals("Run blood build --help") == [.Bash]
+    assert task_goals("Write greet.sh. Use Bash to run it and check the output.") == [.Code, .Bash]
+    assert task_goals("Write a script to run blood test") == [.Code]
+    let ws = Workspace { cwd: "/project", permission: "workspace" }
+    assert ws.can_attempt(.Code) && ws.can_attempt(.Check) && ws.can_attempt(.Lint)
+    assert !ws.can_attempt(.Bash) && !ws.can_attempt(.Build) && !ws.can_attempt(.Test)
+    ws.permission = "read-only"
+    assert !ws.can_attempt(.Code) && !ws.can_attempt(.Check)
+}
+
+test "a compound task needs file changes and current checks for every requested command" {
+    let goals = task_goals("Edit main.blood, run blood test and build it.")
+    let ws = Workspace { cwd: "/project", permission: "trusted" }
+    assert ws.missing([]).is_empty() && !ws.missing([.Bash]).is_empty()
+    ws.commands.push(CommandRecord { tool: "execute_bash_command", command: "echo blood build", status: "passed" })
+    assert ws.missing([.Bash]).is_empty()
+    assert ws.missing(goals).contains("file tools") && ws.missing(goals).contains("blood build")
+    ws.checks.push("blood build passed")
+    ws.checks.push("blood test passed")
+    assert ws.missing(goals).contains("file tools")
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all(ws.cwd)?
+        let _ = ws.change(Action { tool: "create_file", path: "main.blood", value: "namespace app" })?
+    }
+    assert ws.checks.is_empty() && ws.missing(goals).contains("blood test")
+    ws.checks.push("blood test passed")
+    assert ws.missing(goals).contains("blood build")
+    ws.checks.push("blood build passed")
+    assert ws.missing(goals).is_empty()
+}
+
+test "only exact Blood verbs qualify as equivalent Bash commands" {
+    for script in ["blood build --help", "blood build || true", "echo blood build", "blood test; pwd", "blood new ."] {
+        let record = CommandRecord { tool: "execute_bash_command", command: script.clone() }
+        assert !record.is_gate()
+    }
+    for gate in ["check", "lint", "test", "build"] {
+        let record = CommandRecord { tool: "execute_bash_command", command: "blood ${gate}" }
+        assert record.is_gate()
+    }
+}
+
+test "successful retries clear only the corresponding failure and preserve the command history" {
+    let ws = Workspace { cwd: "/project", permission: "trusted" }
+    let bash = CommandRecord { tool: "execute_bash_command", command: "./verify.sh", status: "failed", exit_code: .Some(7u8) }
+    let build = CommandRecord { tool: "blood", command: "blood build", status: "timed_out" }
+    ws.commands.push(bash.clone())
+    ws.commands.push(build.clone())
+    assert ws.failure() is .Some(failed) && failed.outcome() == "blood build timed_out"
+    build.status = "passed"
+    ws.commands.push(move build)
+    assert ws.failure() is .Some(failed) && failed.outcome() == "bash failed (exit 7)"
+    bash.status = "passed"
+    bash.exit_code = .Some(0u8)
+    ws.commands.push(move bash)
+    assert ws.failure().is_none() && ws.commands.len() == 4u64
 }
 
 test "accept one action and reject reasoning blocks and extra documents" {
@@ -52,8 +190,11 @@ test "accept one action and reject reasoning blocks and extra documents" {
     assert multiple.is_none()
     let hidden: Option<Action> = try decode_action("<think>${raw}</think>")
     assert hidden.is_none()
-    let shell: Option<Action> = try decode_action(r#"{"tool":"execute_bash_command","command":"echo nope"}"#)
-    assert shell.is_none()
+    let shell = decode_action(r#"{"tool":"execute_bash_command","command":"echo hello"}"#)?
+    assert shell.tool == "execute_bash_command" && shell.value == "echo hello"
+    let duplicate: Option<Action> = try decode_action(r#"{"tool":"execute_bash_command","command":"pwd","command":"id"}"#)
+    let override: Option<Action> = try decode_action(r#"{"tool":"execute_bash_command","command":"pwd","manual":true}"#)
+    assert duplicate.is_none() && override.is_none()
     let missing: Option<Action> = try decode_action(r#"{"tool":"edit_file","path":"x.blood","old":"x"}"#)
     assert missing.is_none()
     assert decode_action(r#"{"tool":"create_file","path":"src/x.blood","content":"a\nb"}"#)?.value == "a\nb"
@@ -127,19 +268,33 @@ test "source search and attachment do not include hidden and unrelated data" {
     }
 }
 
-test "only fixed Blood commands may reach a process" {
-    provide { std.sys.Process.Test } {
-        let ws = Workspace { cwd: "/work", permission: "workspace" }
-        let chained: Option<str> = try ws.gate("check && echo oops", false)
-        assert chained.is_none()
-        let execute: Option<str> = try ws.gate("test", false)
-        assert execute.is_none()
-        ws.permission = "read-only"
-        let check: Option<str> = try ws.gate("check", false)
-        assert check.is_none()
-        ws.permission = "trusted"
-        let run: Option<str> = try ws.gate("run", false)
-        assert run.is_none()
+test "Blood commands use fixed argv and Bash is restricted to trusted sessions" {
+    let ws = Workspace { cwd: "/work", permission: "trusted" }
+    let shell = Action { tool: "execute_bash_command", value: "printf ok | wc -c" }
+    let project = Action { tool: "new_project", value: "hello_world" }
+    let cmd = ws.prepare(shell, .Interactive)?
+    assert cmd.program == "bash" && cmd.args == ["-c", shell.value.clone()] && cmd.cwd == ws.cwd
+    assert ws.prepare(project, .Headless)?.args == ["new", ".", "--name", "hello_world"]
+    for bad in ["--help", "../elsewhere", "bad;name", ""] {
+        assert (try ws.prepare(Action { tool: "new_project", value: bad.clone() }, .Headless)).is_err()
+    }
+    for bad in ["  ", "a\x00b", micro_hct.ui.repeat_str("x", 8193u64)] {
+        assert (try ws.prepare(Action { tool: shell.tool.clone(), value: bad.clone() }, .Headless)).is_err()
+    }
+    for mode in ["trusted", "workspace", "read-only"] {
+        ws.permission = mode.clone()
+        assert (try ws.prepare(shell, .Headless)).is_ok() == (mode == "trusted")
+        assert (try ws.prepare(project, .Interactive)).is_ok() == (mode == "trusted")
+        for gate in ["check", "lint", "build", "test"] {
+            let action = Action { tool: "blood", value: gate.clone() }
+            let manual = ws.prepare(action, .Manual)?
+            assert manual.args == [gate.clone()] && manual.program == "blood" && manual.cwd == "/work"
+            let allowed = mode == "trusted" || (mode == "workspace" && (gate == "check" || gate == "lint"))
+            assert (try ws.prepare(action, .Interactive)).is_ok() == allowed
+        }
+        for gate in ["check && echo oops", "run", "new", "--version"] {
+            assert (try ws.prepare(Action { tool: "blood", value: gate.clone() }, .Manual)).is_err()
+        }
     }
 }
 

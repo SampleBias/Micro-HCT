@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opt-in test using the real GGUF, with all downloads disabled.
+# Opt-in test with the real GGUF. Trusted turns run Bash as the current user.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
@@ -22,16 +22,49 @@ grep -qF 'blood check passed' "$work/report"
 (cd "$work" && blood check)
 echo "Live Blood edit passed."
 
-# Check successive interactive turns in a single Qwen process. Chat can recover
-# from an error and still exit zero, so check the journal as well.
+# Switch from a greeting to real commands and back in one model process.
+unset MICRO_HCT_PERMISSION
 export XDG_STATE_HOME="$work/chat-state"
-printf 'hello\nhi\nbuild be a game\nexit\n' |
-  "$root/micro-hct" chat --workspace "$work" >"$work/chat" 2>&1
+printf '%s\n' 'hello' 'Use Bash to run pwd and report the current path.' \
+  'Can you build the project?' 'Thanks!' 'exit' |
+  "$root/micro-hct" agent --workspace "$work" >"$work/chat" 2>&1
 log=("$XDG_STATE_HOME"/micro-hct/sessions/*.jsonl)
-if [[ $(grep -c '"role":"assistant"' "${log[0]}") != 3 ]] ||
-   grep -q '"role":"call"' "${log[0]}" ||
-   [[ $(grep -c 'Qwen 3.5 ready' "$work/chat") != 1 ]]; then
+if [[ $(grep -c 'Qwen 3.5 ready' "$work/chat") != 1 ]] ||
+   ! awk '
+     /"role":"user"/ { turn++ }
+     /"role":"assistant"/ { answers++ }
+     /"role":"call"/ && (turn == 1 || turn == 4) { wrong++ }
+     /"role":"call"/ && /execute_bash_command/ && turn == 2 { shell++ }
+     /"role":"tool"/ && /blood build passed/ && turn == 3 { built++ }
+     END { exit !(answers == 4 && !wrong && shell && built) }
+   ' "${log[0]}" || ! grep -Fq "bash passed (exit 0)\\n$work" "${log[0]}"; then
   cat "$work/chat" >&2
   exit 1
 fi
-echo "Live chat passed."
+code=0
+"$work/sample" || code=$?
+[[ $code == 42 ]]
+echo "Live conversation, Bash and build passed."
+
+# Test the behavior independently of the model's own assertions and answer.
+mkdir "$work/new"
+"$root/micro-hct" run --workspace "$work/new" \
+  'Create a new Blood project named signalbox here that prints "Signal ready" instead of the default greeting. Update the test, run blood test, then build it.' | tee "$work/new-report"
+for command in 'blood new . --name signalbox' 'blood test' 'blood build'; do
+  grep -qF "\"command\":\"$command\",\"status\":\"passed\"" "$work/new-report"
+done
+[[ -f "$work/new/package.blood" && -x "$work/new/signalbox" ]]
+(cd "$work/new" && blood check && blood test && ./signalbox >"$work/output")
+printf 'Signal ready\n' | cmp - "$work/output"
+echo "Live project creation, test, build and exact executable output passed."
+
+# A shell script is also a complete task without a Blood manifest.
+mkdir "$work/scripts"
+"$root/micro-hct" run --workspace "$work/scripts" \
+  'Create a Bash script named greet.sh in this folder that prints "hello agent". Use Bash to run it and check the output.' | tee "$work/script-report"
+grep -qF '"tool":"execute_bash_command"' "$work/script-report"
+grep -qF '"output":"hello agent' "$work/script-report"
+[[ ! -e "$work/scripts/package.blood" ]]
+(cd "$work/scripts" && bash -n greet.sh && bash greet.sh >"$work/script-output")
+printf 'hello agent\n' | cmp - "$work/script-output"
+echo "Live Bash script creation and execution passed."

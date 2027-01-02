@@ -6,15 +6,20 @@ pub fn menu(cwd: str, permission: str, cols: u64) needs { std.sys.Env, std.sys.S
     let model = if narrow { "Qwen 3.5 4B · Q4_K_M" } else { "Qwen 3.5 4B Blood Coding Agent · Q4_K_M" }
     let tag = if narrow { "auto" } else { "auto-selected" }
     let out = "  ${micro_hct.ui.accent("1 ●")} ${micro_hct.ui.strong(model)}  ${micro_hct.ui.muted(tag)}\n\n"
-    let files = if permission == "read-only" { "read_file  list_directory  search_code" }
-        else { "read_file  list_directory  search_code\ncreate_file  edit_file  blood" }
+    let files = if permission == "read-only" { "list_directory  read_file  search_code" }
+        else { "list_directory  read_file  search_code\ncreate_file  edit_file" }
+    let access = if permission == "trusted" { "trusted · auto-run Bash as your user" }
+        else { "${permission} · agent Bash off" }
+    let tools = if permission == "trusted" { "blood check / lint / test / build\nnew_project  execute_bash_command" }
+        else if permission == "workspace" { "blood check / lint" } else { "Inspection only" }
     for (key, value) in [
-        ("Tools", files),
-        ("Filesystem", "/pwd  /cd path  !  !cd path  !cmd  Tab"),
-        ("File operations", "/add file  /add folder"),
-        ("Blood", "/check  /lint  /test  /build"),
+        ("Permission", access),
+        ("Agent files", files),
+        ("Agent tools", tools),
+        ("Workspace", "/pwd  /cd path  /add file  /add folder"),
+        ("Run directly", "!cmd  !  /check  /lint  /test  /build"),
         ("Commands", "/menu  /status  /clear  /skills  exit"),
-        ("Steer", "Ctrl+I or Ctrl+C during generation"),
+        ("Steer", "Ctrl+I or Ctrl+C while the agent works"),
     ] {
         let label = micro_hct.ui.accent(key)
         out.push("  ${label}")
@@ -42,7 +47,7 @@ priv fn Session.navigate(mut s: Session, raw: str) -> bool needs { std.sys.Env, 
 }
 
 priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { Problem, std.sys.IoError } {
     if s.shell || line.starts_with("!") {
         let script = if s.shell { line.clone() } else { line[1u64..line.len()].trim() }
         if script == "exit" || script == "quit" { s.shell = false; return false }
@@ -54,6 +59,8 @@ priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bo
         cmd.cwd = s.ws.cwd.clone()
         cmd.stdout = .Inherit
         cmd.stderr = .Inherit
+        s.ws.reads = Map.new()
+        s.ws.checks.clear()
         if std.sys.Process.run_status(cmd)?.status != .Code(0u8) { micro_hct.ui.print_warning("Command failed.") }
         return false
     }
@@ -80,7 +87,7 @@ priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bo
         micro_hct.ui.print_success("Attached ${name} to your next request.")
         if s.context.ends_with("[truncated]") || body.contains("[truncated") { micro_hct.ui.print_warning("Attachment truncated.") }
     } else if line == "/check" || line == "/lint" || line == "/test" || line == "/build" {
-        let result = s.ws.gate(line[1u64..line.len()].clone(), true)?
+        let result = s.ws.execute(Action { tool: "blood", value: line[1u64..line.len()].clone() }, .Manual)?
         micro_hct.ui.print_text(result)
         s.context = "Latest local command:\n${result}"
     } else if line == "/skills" {

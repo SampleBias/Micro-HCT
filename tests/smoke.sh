@@ -7,7 +7,7 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 export HOME="$scratch/home" XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state"
 export PATH="$scratch/bin:/usr/bin:/bin"
-unset MICRO_HCT_LLAMA MICRO_HCT_OFFLINE MICRO_HCT_PERMISSION
+unset MICRO_HCT_LLAMA MICRO_HCT_OFFLINE MICRO_HCT_PERMISSION MICRO_HCT_TEST_STEPS
 mkdir -p "$scratch"/{bin,archive/llama,project/src} "$HOME"
 cd "$scratch/project"
 version=$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$root/package.blood")
@@ -30,6 +30,15 @@ while (( $# )); do
   shift
 done
 printf '%s' "$prefix"
+if [[ -n ${MICRO_HCT_TEST_STEPS:-} ]]; then
+  exec 3<"$MICRO_HCT_TEST_STEPS"
+  while IFS= read line; do
+    printf '%s\n' "$line" >>"$MICRO_HCT_TEST_STEPS.inputs"
+    IFS= read -r result <&3 || exit 2
+    printf '%s%s<|im_end|>\n%s' "$suffix" "$result" "$prefix"
+  done
+  exit 0
+fi
 while IFS= read line; do
   case "$line" in
     'oversized reply'*) printf -v result '{"tool":"answer","text":"%128000s"}' x ;;
@@ -98,7 +107,18 @@ printf '/pwd\n/status\n/add src\n/menu\nexit\n' | "$bin" >"$scratch/chat"
 grep -Fq "v$version" "$scratch/chat"
 grep -q 'Attached src' "$scratch/chat"
 grep -q 'auto-selected' "$scratch/chat"
+grep -Fq 'trusted · auto-run Bash as your user' "$scratch/chat"
+grep -q 'new_project  execute_bash_command' "$scratch/chat"
 grep -q 'You \[project\]' "$scratch/chat"
+MICRO_HCT_PERMISSION=read-only "$bin" menu >"$scratch/read-only"
+grep -q 'agent Bash off' "$scratch/read-only"
+if grep -Eq 'execute_bash_command|edit_file' "$scratch/read-only"; then exit 1; fi
+# The chat alias retains explicit user-run shell commands even when model
+# execution is disabled. The selected workspace can contain spaces.
+mkdir -p "$scratch/work space"
+printf '!pwd > manual-path\nexit\n' | "$bin" chat --workspace "$scratch/work space" --permission read-only >"$scratch/manual"
+grep -q 'agent Bash off' "$scratch/manual"
+[[ $(cat "$scratch/work space/manual-path") == "$scratch/work space" ]]
 [[ $(wc -l <"$LOG") == 4 ]]
 # A process launch error must survive a plausible success response from the model.
 chmod 700 src/main.blood
@@ -108,4 +128,140 @@ grep -q '"status":"check_failed"' "$scratch/failed"
 grep -q 'blood check failed' "$scratch/failed"
 grep -q 'namespace sample' src/main.blood
 [[ $(stat -c %a src/main.blood) == 700 ]]
+
+# Replay the model protocol against real subprocesses. Restricted sessions must
+# reject forged calls even if a backend ignores the supplied grammar.
+export MICRO_HCT_TEST_STEPS="$scratch/steps"
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"execute_bash_command","command":"printf '%s' \"$PWD\" > ran; printf 'two\\none\\n' | sort; printf warning >&2"}
+{"tool":"answer","text":"Done."}
+EOF
+for mode in read-only workspace; do
+  if "$bin" run --permission "$mode" "What is in this directory?" >"$scratch/denied"; then exit 1; fi
+  grep -q 'Permission denied' "$scratch/denied"
+  [[ ! -e ran ]]
+done
+MICRO_HCT_PERMISSION=workspace "$bin" run --permission trusted "use Bash" >"$scratch/bash"
+[[ $(cat ran) == "$PWD" ]]
+grep -q '"status":"completed_unverified"' "$scratch/bash"
+grep -q '"exit_code":0' "$scratch/bash"
+grep -q 'Tool result: bash passed (exit 0).*one.*two.*warning' "$MICRO_HCT_TEST_STEPS.inputs"
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"execute_bash_command","command":"printf '%100000s' abc; printf done > drained; exit 7"}
+{"tool":"answer","text":"All good."}
+EOF
+if "$bin" run "use Bash" >"$scratch/bash-failed"; then exit 1; fi
+[[ $(cat drained) == done ]]
+grep -q '"status":"command_failed"' "$scratch/bash-failed"
+grep -q '"answer":"bash failed (exit 7)' "$scratch/bash-failed"
+grep -q '"exit_code":7' "$scratch/bash-failed"
+grep -q '"truncated":true' "$scratch/bash-failed"
+[[ $(wc -c <"$scratch/bash-failed") -lt 8192 ]]
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"execute_bash_command","command":"pwd"}
+{"tool":"edit_file","path":"src/main.blood","old":"sample","new":"changed"}
+{"tool":"answer","text":"Done."}
+EOF
+if "$bin" run "edit with a stale read" >"$scratch/stale"; then exit 1; fi
+grep -q 'Use read_file before editing' "$scratch/stale"
+grep -q 'namespace sample' src/main.blood
+
+# An answer alone cannot pass for an actual build. A later edit must also
+# invalidate the earlier build, even when the model confidently says it is done.
+cat >"$scratch/bin/blood" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+if [[ $* == 'build --help' ]]; then echo 'usage: blood build'; exit 0; fi
+[[ $# == 1 && $1 == build ]]
+cat src/main.blood >>builds
+[[ ! -e fail-build ]]
+EOF
+chmod +x "$scratch/bin/blood"
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"blood","command":"build"}
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"edit_file","path":"src/main.blood","old":"sample","new":"app"}
+{"tool":"answer","text":"Already built."}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Rebuilt."}
+EOF
+"$bin" run "Change src/main.blood and build the project." >"$scratch/rebuild"
+[[ $(cat builds) == $'namespace sample\nnamespace app' ]]
+grep -q 'no tool result yet' "$MICRO_HCT_TEST_STEPS.inputs"
+grep -q '"answer":"Rebuilt."' "$scratch/rebuild"
+grep -q '"checks":\["blood build passed"\]' "$scratch/rebuild"
+
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"answer","text":"Built."}
+{"tool":"answer","text":"Built again."}
+EOF
+for request in 'Please build this project?' 'Can you build the project?' 'Can you build it?'; do
+  if "$bin" run "$request" >"$scratch/skipped"; then exit 1; fi
+  grep -q 'No tool result confirmed' "$scratch/skipped"
+done
+if "$bin" run --permission workspace "Build this project." >"$scratch/forbidden"; then exit 1; fi
+grep -q 'Permission denied' "$scratch/forbidden"
+[[ $(wc -l <builds) == 2 ]]
+
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"edit_file","path":"src/main.blood","old":"app","new":"edited"}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Edited and built."}
+{"tool":"answer","text":"Done."}
+EOF
+if "$bin" run "Edit src/main.blood and build it." >"$scratch/missed-edit"; then exit 1; fi
+grep -q 'Failed file changes' "$scratch/missed-edit"
+grep -q 'namespace app' src/main.blood
+
+# A repair and a successful retry resolve the failed command. Both attempts
+# remain in the report. Plain greetings go straight to the user.
+touch fail-build
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"blood","command":"build"}
+{"tool":"execute_bash_command","command":"mv fail-build fixed"}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Repaired."}
+EOF
+"$bin" run "Build this project." >"$scratch/repaired"
+grep -q '"checks":\["blood build passed"\]' "$scratch/repaired"
+grep -q '"command":"blood build","status":"failed"' "$scratch/repaired"
+grep -q '"command":"blood build","status":"passed"' "$scratch/repaired"
+
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Edited and built."}
+{"tool":"answer","text":"Finished."}
+EOF
+if "$bin" run "Edit src/main.blood to change app to demo and build it." >"$scratch/no-edit"; then exit 1; fi
+grep -q 'Use the file tools' "$scratch/no-edit"
+grep -q 'namespace app' src/main.blood
+
+# A successful shell exit alone cannot qualify help text as a build.
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"execute_bash_command","command":"blood build --help"}
+{"tool":"answer","text":"Built."}
+{"tool":"answer","text":"Built."}
+EOF
+if "$bin" run "Build this project." >"$scratch/help-only"; then exit 1; fi
+grep -q 'usage: blood build' "$scratch/help-only"
+grep -q 'No tool result confirmed' "$scratch/help-only"
+
+# Bash is unrestricted. Even a successful earlier build is stale if a later
+# shell command may have overwritten the source.
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"blood","command":"build"}
+{"tool":"execute_bash_command","command":"printf 'namespace after\\n' >src/main.blood"}
+{"tool":"answer","text":"Built."}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Rebuilt after Bash."}
+EOF
+"$bin" run "Build this project." >"$scratch/bash-write"
+grep -q 'Rebuilt after Bash' "$scratch/bash-write"
+[[ $(tail -n2 builds) == $'namespace app\nnamespace after' ]]
+
+echo '{"tool":"answer","text":"Hi!"}' >"$MICRO_HCT_TEST_STEPS"
+"$bin" run "Hello" >"$scratch/hello"
+grep -q '"answer":"Hi!"' "$scratch/hello"
+grep -q '"commands":\[\]' "$scratch/hello"
 echo "CLI smoke tests passed."

@@ -6,6 +6,7 @@ pub struct Report {
     pub answer: str,
     pub changes: Vec<str>,
     pub checks: Vec<str>,
+    pub commands: Vec<CommandRecord>,
     pub session: str,
 }
 
@@ -52,46 +53,45 @@ pub fn journal(cfg: Config) -> str needs { std.sys.Fs, std.sys.Process } fails {
     file
 }
 
-pub fn Workspace.gate(mut ws: Workspace, gate: str, user: bool) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    if !user && (ws.permission == "read-only" || ((gate == "test" || gate == "build") && ws.permission != "trusted")) {
-        fail Problem { msg: "This session does not allow that Blood command." }
-    }
-    if gate != "check" && gate != "lint" && gate != "test" && gate != "build" {
-        fail Problem { msg: "Choose check, lint, test or build." }
-    }
-    let cmd = std.sys.command("blood")
-    cmd.cwd = ws.cwd.clone()
-    cmd.args = [gate.clone()]
-    cmd.timeout_ns = 180_000_000_000u64
-    let out = std.sys.Process.run_status(cmd) catch {
-        err => {
-            ws.checks.push("blood ${gate} failed")
-            fail err
-        }
-    }
-    let status = if out.status == .Code(0u8) { "passed" } else { "failed" }
-    ws.checks.push("blood ${gate} ${status}")
-    "blood ${gate} ${status}\n${clip("${out.stdout}${out.stderr}", 4000u64)}"
-}
-
-priv fn Workspace.perform(mut ws: Workspace, action: Action) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn Workspace.perform(mut ws: Workspace, action: Action, origin: CommandOrigin) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { Problem, std.sys.IoError } {
     match action.tool {
         "read_file" | "list_directory" => ws.inspect(action.tool, action.path, "", action.start_line)?,
         "search_code" => ws.inspect(action.tool, ".", action.value)?,
         "create_file" | "edit_file" => ws.change(action)?,
-        "blood" => ws.gate(action.value, false)?,
+        "blood" | "new_project" | "execute_bash_command" => ws.execute(action, origin)?,
         _ => fail Problem { msg: "Unknown tool." },
+    }
+}
+
+priv fn Action.label(action: Action) -> str {
+    match action.tool {
+        "blood" | "new_project" | "search_code" => action.value.clone(),
+        "execute_bash_command" => std.json.encode(action.value),
+        _ => action.path.clone(),
     }
 }
 
 pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.os.Libc }
     fails { std.sys.IoError, Problem } {
+    let origin: CommandOrigin = if s.interactive { .Interactive } else { .Headless }
+    s.ws.commands.clear()
+    s.ws.changed.clear()
+    s.ws.checks.clear()
     let input = if s.context.is_empty() { task.clone() } else { "${s.context}\nTask: ${task}" }
     s.context = ""
     s.record("user", input)
+    let goals = task_goals(task)
+    for goal in goals {
+        if !s.ws.can_attempt(goal) { fail Problem { msg: s.ws.task_hint(goal, task) } }
+    }
+    if !goals.is_empty() { input.push("\nTask state: ${s.ws.task_hint(goals[0u64], task)}") }
     let previous = ""
-    for _ in 0u64..16u64 {
+    let problem = ""
+    let failed_writes: Vec<str> = []
+    let reminded = false
+    for _ in 0u64..24u64 {
         child.write_all(input_line(input))?
         let raw = receive(mut child, .Reply, s.interactive)?
         let action = decode_action(raw) catch {
@@ -99,36 +99,73 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> st
             _ => ?,
         }
         if action.tool == "answer" {
-            s.record("assistant", action.value)
+            if !problem.is_empty() { fail Problem { msg: problem } }
             if action.value.trim().is_empty() { fail Problem { msg: "Empty answer from Qwen." } }
-            return action.value
+            let missing = s.ws.missing(goals)
+            if !failed_writes.is_empty() || !missing.is_empty() {
+                let hint = if failed_writes.is_empty() { missing.clone() } else {
+                    "Failed file changes still need correction. Read before editing: ${std.text.join(failed_writes, ", ")}."
+                }
+                if reminded { fail Problem { msg: "No tool result confirmed the requested action. ${hint}" } }
+                reminded = true
+                input = "The requested action has no tool result yet. ${hint}\nTask: ${clip(task, 1000u64)}"
+                s.record("feedback", input)
+                continue
+            }
+            // Never let a plausible model answer overwrite an observed failure.
+            let answer = if s.ws.failure() is .Some(failed) { "${failed.outcome()}. See the command output." }
+                else { action.value.clone() }
+            s.record("assistant", answer)
+            return answer
         }
         if raw == previous { fail Problem { msg: "Qwen repeated the same tool call. Stopped to avoid a loop." } }
         previous = raw.clone()
         s.record("call", raw)
         if s.interactive {
-            let label = if action.tool == "blood" || action.tool == "search_code" { action.value.clone() } else { action.path.clone() }
-            micro_hct.ui.write_out_quiet("  ${micro_hct.ui.accent("› ${action.tool}")}  ${micro_hct.ui.muted(clip(label, 96u64))}\n")
+            let label = if action.tool == "execute_bash_command" { action.label() } else { clip(action.label(), 120u64) }
+            micro_hct.ui.write_out_quiet("  ${micro_hct.ui.accent("› ${action.tool}")}  ${micro_hct.ui.muted(label)}\n")
         }
-        let result = s.ws.perform(action) catch {
-            Problem { msg } => "Error: ${msg}",
-            std.sys.IoError { kind, path } => "Error: ${kind} at ${path}",
+        let count = s.ws.commands.len()
+        problem = ""
+        let result = s.ws.perform(action, origin) catch {
+            Problem { msg } => { problem = msg.clone(); "Error: ${msg}" },
+            std.sys.IoError { kind, path } => { problem = "${kind} at ${path}"; "Error: ${problem}" },
         }
-        if s.interactive && result.starts_with("Error:") { micro_hct.ui.print_warning(result) }
-        if s.interactive && action.tool == "blood" { micro_hct.ui.print_info(result) }
         s.record("tool", result)
-        input = "Tool result: ${result}"
+        if !s.ws.allows(action) { fail Problem { msg: problem } }
+        if action.tool == "edit_file" || action.tool == "create_file" {
+            failed_writes.retain({ file => file != action.path })
+            if !problem.is_empty() { failed_writes.push(action.path.clone()) }
+        }
+        if s.interactive && !problem.is_empty() { micro_hct.ui.print_warning(result) }
+        if s.ws.commands.len() > count {
+            if s.interactive { micro_hct.ui.print_info(result) }
+            if s.ws.commands[count].status == "interrupted" { fail Problem { msg: "Interrupted" } }
+        }
+        input = "Tool result: ${result}\nCurrent task: ${clip(task, 1000u64)}"
+        if action.tool == "new_project" && s.ws.changed.contains("main.blood") {
+            input.push("\nThe starter executable already works. For custom behavior, read main.blood. Keep the entry point if possible, implement the logic in a function and test its return value. Preserve the exact case of requested text.")
+        } else if action.tool == "blood" && !s.ws.changed.is_empty() && s.ws.checks.contains("blood ${action.value} failed") {
+            input.push("\nWhen repairing code, read the affected file again before editing. Fix the diagnostic and rerun the failed command.")
+            if s.ws.permission == "trusted" { input.push(" Look up unfamiliar APIs with blood show --docs SYMBOL via Bash.") }
+        }
     }
-    fail Problem { msg: "Reached the 16-step task limit." }
+    fail Problem { msg: "Reached the 24-step task limit." }
 }
 
 pub fn Session.report(s: Session, answer: str, error: bool) -> u8 needs { std.sys.Stdio } {
-    let failed = false
-    for check in s.ws.checks { if check.ends_with(" failed") { failed = true } }
-    let status = if error { "error" } else if failed { "check_failed" } else if s.ws.changed.is_empty() { "completed" } else { "completed_unverified" }
-    let report = Report { status, answer: answer.clone(), changes: s.ws.changed.clone(), checks: s.ws.checks.clone(), session: s.log.clone() }
+    let unverified = !s.ws.changed.is_empty()
+    for cmd in s.ws.commands {
+        if cmd.tool == "execute_bash_command" { unverified = true }
+    }
+    let failure = s.ws.failure()
+    let status = if error { "error" } else if failure is .Some(failed) {
+        if failed.tool == "blood" { "check_failed" } else { "command_failed" }
+    } else if unverified { "completed_unverified" } else { "completed" }
+    let report = Report { status, answer: answer.clone(), changes: s.ws.changed.clone(), checks: s.ws.checks.clone(),
+        commands: s.ws.commands.clone(), session: s.log.clone() }
     micro_hct.ui.write_out_quiet("${std.json.encode(report)}\n")
-    if error || failed { 1u8 } else { 0u8 }
+    if error || failure.is_some() { 1u8 } else { 0u8 }
 }
 
 

@@ -1,0 +1,184 @@
+/// Commands issued by the agent run in the active workspace. Only the Bash tool
+/// interprets shell syntax. Blood verbs and package names are separate arguments.
+namespace micro_hct
+
+@derive(Copy)
+pub enum CommandOrigin { Manual, Interactive, Headless }
+
+@derive(std.Json)
+pub struct CommandRecord {
+    pub tool: str,
+    pub command: str,
+    pub status: str = "failed",
+    pub exit_code: Option<u8> = .None,
+    pub output: str = "",
+    pub truncated: bool = false,
+}
+
+pub fn CommandRecord.outcome(r: CommandRecord) -> str {
+    let label = if r.tool == "execute_bash_command" { "bash" } else { r.command.clone() }
+    let code = if r.exit_code is .Some(n) { " (exit ${n})" } else { "" }
+    "${label} ${r.status}${code}"
+}
+
+pub fn CommandRecord.summary(r: CommandRecord) -> str {
+    let suffix = if r.truncated { "\n[output truncated]" } else { "" }
+    "${r.outcome()}\n${r.output}${suffix}"
+}
+
+/// A shell prefix is insufficient evidence. For example, 'blood build --help'
+/// exits successfully without compiling anything.
+pub fn CommandRecord.is_gate(r: CommandRecord) -> bool {
+    if r.tool == "blood" { return true }
+    if r.tool != "execute_bash_command" { return false }
+    match r.command {
+        "blood check" | "blood lint" | "blood test" | "blood build" => true,
+        _ => false,
+    }
+}
+
+/// A successful retry resolves that command only. Preserve all attempts in the
+/// log, even when a later action repairs the failure.
+pub fn Workspace.failure(ws: Workspace) -> Option<CommandRecord> {
+    let seen: Vec<str> = []
+    for i in 0u64..ws.commands.len() {
+        let cmd = ws.commands[ws.commands.len() - i - 1u64]
+        let key = if cmd.tool == "new_project" { cmd.tool.clone() } else { "command:${cmd.command}" }
+        if seen.contains(key) { continue }
+        if cmd.status != "passed" { return .Some(cmd.clone()) }
+        seen.push(move key)
+    }
+    .None
+}
+
+pub fn Workspace.allows(ws: Workspace, action: Action) -> bool {
+    match action.tool {
+        "read_file" | "list_directory" | "search_code" => true,
+        "create_file" | "edit_file" => ws.permission == "trusted" || ws.permission == "workspace",
+        "blood" => ws.permission == "trusted" ||
+            (ws.permission == "workspace" && (action.value == "check" || action.value == "lint")),
+        "execute_bash_command" | "new_project" => ws.permission == "trusted",
+        _ => false,
+    }
+}
+
+pub fn Workspace.prepare(ws: Workspace, action: Action, origin: CommandOrigin) -> std.sys.Command fails { Problem } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = ws.cwd.clone()
+    match action.tool {
+        "blood" => {
+            let gate = action.value
+            if gate != "check" && gate != "lint" && gate != "test" && gate != "build" {
+                fail Problem { msg: "Choose check, lint, test or build." }
+            }
+            if !(origin is .Manual) && !ws.allows(action) {
+                fail Problem { msg: "Permission denied: blood ${gate} is disabled in ${ws.permission} mode." }
+            }
+            cmd.args = [gate.clone()]
+        },
+        "new_project" => {
+            if !ws.allows(action) { fail Problem { msg: "Permission denied: new_project requires trusted mode." } }
+            let name = action.value
+            if name.is_empty() || name.len() > 64u64 || !std.text.is_ascii_alpha(name.byte(0u64)) {
+                fail Problem { msg: "Use a short Blood package name starting with a letter." }
+            }
+            for i in 0u64..name.len() {
+                let b = name.byte(i)
+                if !std.text.is_ascii_alnum(b) && b != '_' { fail Problem { msg: "Use letters, digits and underscores in a package name." } }
+            }
+            cmd.args = ["new", ".", "--name", name.clone()]
+        },
+        "execute_bash_command" => {
+            if !ws.allows(action) { fail Problem { msg: "Permission denied: Bash requires trusted mode." } }
+            let script = action.value
+            if script.trim().is_empty() || script.contains("\x00") || script.len() > 8192u64 {
+                fail Problem { msg: "Use a nonempty Bash command of at most 8192 bytes without NUL." }
+            }
+            cmd.program = "bash"
+            cmd.args = ["-c", script.clone()]
+        },
+        _ => fail Problem { msg: "Unknown command tool." },
+    }
+    cmd
+}
+
+/// Keep draining long outputs without retaining them. Merging stderr prevents a
+/// full second pipe from blocking the child. The deadline also covers closed pipes.
+priv fn capture(cmd: std.sys.Command, mut result: CommandRecord, interactive: bool, timeout_ns: u64)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
+    let stdin = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let tty = interactive && std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
+    let mode: Option<std.sys.TtyMode> = if tty { .Some(std.sys.Tty.raw_mode(stdin)?) } else { .None }
+    defer { if mode is .Some(saved) { let _ = try std.sys.Tty.restore(stdin, saved) } }
+
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd, opts)?
+    defer std.sys.IoChild.abort(move child)
+    let start = std.perf.now_ns()
+    let data = std.bytes.Bytes.new()
+    let eof = false
+    loop {
+        if tty && interrupted() { result.status = "interrupted"; break }
+        if std.perf.now_ns() - start >= timeout_ns { result.status = "timed_out"; break }
+        if eof {
+            let .Some(status) = child.wait_within(100_000_000u64)? else { continue }
+            match status {
+                .Code(code) => {
+                    result.exit_code = .Some(code)
+                    if code == 0u8 { result.status = "passed" }
+                },
+                .Signal(number) => data.push_str("\nTerminated by signal ${number}"),
+                .Unknown => data.push_str("\nUnknown exit status"),
+            }
+            break
+        }
+        let n = child.read_stdout_within(mut data, 100_000_000u64) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0u64 { eof = true }
+        if data.len() > 4000u64 {
+            data.truncate(4000u64)
+            result.truncated = true
+        }
+    }
+    result.output = micro_hct.ui.strip_ansi(std.text.from_utf8_lossy(data.view_of())).replace("\x00", "").trim_end()
+}
+
+pub fn Workspace.execute(mut ws: Workspace, action: Action, origin: CommandOrigin)
+    -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { Problem } {
+    let cmd = ws.prepare(action, origin)?
+    let shell = action.tool == "execute_bash_command"
+    let label = if shell { action.value.clone() } else { "blood ${std.text.join(cmd.args, " ")}" }
+    let result = CommandRecord { tool: action.tool.clone(), command: label.clone() }
+    let timeout_ns = if shell { 60_000_000_000u64 } else { 180_000_000_000u64 }
+    if action.tool == "new_project" && (exists(std.path.join(ws.cwd, "package.blood")) || exists(std.path.join(ws.cwd, "workspace.blood"))) {
+        fail Problem { msg: "A Blood project already exists. Read the manifest and edit its files." }
+    }
+    if shell || action.tool == "new_project" {
+        ws.reads = Map.new()
+        ws.checks.clear()
+    }
+    capture(cmd, mut result, !(origin is .Headless), timeout_ns) catch {
+        std.sys.IoError { kind, path } => { result.output = "Error running ${cmd.program}: ${kind} at ${path}" },
+    }
+    if result.is_gate() {
+        ws.checks.retain({ check => !check.starts_with("${label} ") })
+        let status = if result.status == "passed" { "passed" } else { "failed" }
+        ws.checks.push("${label} ${status}")
+    } else if action.tool == "new_project" && result.status == "passed" {
+        let created: Vec<str> = []
+        for file in ["package.blood", "main.blood", "AGENTS.md", ".gitignore", ".gitattributes"] {
+            if !exists(std.path.join(ws.cwd, file)) { continue }
+            created.push(file.clone())
+            if !ws.changed.contains(file) { ws.changed.push(file.clone()) }
+        }
+        if !created.is_empty() { result.output.push("\nCreated at root: ${std.text.join(created, ", ")}") }
+    }
+    let summary = result.summary()
+    if !(origin is .Manual) { ws.commands.push(move result) }
+    summary
+}

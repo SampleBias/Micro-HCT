@@ -1,7 +1,7 @@
 /// Terminal typography and status messages shared by the REPL and CLI.
 namespace micro_hct.ui
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.2.0"
 pub const TAGLINE: str = "a microhematocrit local code for Blood"
 
 // Red marks actions and identity. Keep prose white and secondary text grey.

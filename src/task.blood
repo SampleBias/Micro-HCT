@@ -1,0 +1,119 @@
+/// Recognize direct requests for actions. This only guides the model and checks
+/// its answer. It never treats user text or an answer as an executable command.
+namespace micro_hct
+
+@derive(Copy, std.Eq)
+pub enum TaskGoal { Bash, Build, Check, Lint, Test, Code }
+
+pub fn TaskGoal.gate(goal: TaskGoal) -> str {
+    match goal {
+        .Build => "build",
+        .Check => "check",
+        .Test => "test",
+        .Lint => "lint",
+        _ => "",
+    }
+}
+
+/// Track file changes and explicitly requested commands independently. A phrase
+/// like "check the output" doesn't request a compiler check.
+pub fn task_goals(task: str) -> Vec<TaskGoal> {
+    let text = std.text.ascii_lower_str(task.trim())
+    if text.ends_with("?") {
+        // A general capability question ("Can you build Blood projects?")
+        // differs from asking for work on a specific project or file.
+        if text.starts_with("can you ") && !text.starts_with("can you run ") {
+            let specific = for marker in [" please ", " this ", " the ", " that ", " my ", " our ", " me ", " a ", " an ",
+                                          " here", " it?", " to ", ".blood", ".sh", ".md"] {
+                if text.contains(marker) { break true }
+            } else { false }
+            if !specific { return [] }
+        }
+        text = text[0u64..(text.len() - 1u64)].trim()
+    }
+    for _ in 0u64..2u64 {
+        let before = text.len()
+        for lead in ["please ", "can you ", "could you ", "would you "] {
+            if text.starts_with(lead) { text = text[lead.len()..text.len()].trim(); break }
+        }
+        if before == text.len() { break }
+    }
+    for qualifier in ["do not ", "don't ", "without ", "no tools", "only explain", "just explain", "dry run", "in chat"] {
+        if text.contains(qualifier) { return [] }
+    }
+    if text == "use bash" || text.starts_with("use bash ") || text.starts_with("run bash ") || text.starts_with("execute bash ") ||
+        (text.starts_with("run ") && (text.contains("in bash") || text.contains("using bash"))) ||
+        (text.starts_with("run blood ") && text.contains(" -")) {
+        if !text.contains(" -") && (text.contains("to build ") || text.contains("run blood build")) {
+            return [.Bash, .Build]
+        }
+        return [.Bash]
+    }
+    let write = for verb in ["create ", "implement ", "edit ", "fix ", "change ", "make ", "write ", "add ", "update "] {
+        if text.starts_with(verb) { break true }
+    } else { false }
+    let build = text.starts_with("build ") || text.starts_with("compile ") || text == "build" ||
+        ((write || text.starts_with("run blood ")) && (text.contains("and build") || text.contains("then build") || text.contains("and compile")))
+    let goals: Vec<TaskGoal> = []
+    for goal in [TaskGoal.Build, TaskGoal.Check, TaskGoal.Lint, TaskGoal.Test] {
+        let verb = goal.gate()
+        let command = "blood ${verb}"
+        let direct = text == command || text == "${command}." || text.starts_with("run ${command}")
+        let chained = (write || build || text.starts_with("run blood ")) &&
+            (text.contains("and ${command}") || text.contains("then ${command}") || text.contains("and run ${command}") ||
+             text.contains("then run ${command}") || text.contains(", run ${command}") || text.contains(". run ${command}"))
+        if direct || chained || (goal is .Build && build) { goals.push(goal) }
+    }
+    if write && (!goals.is_empty() || text.contains(".blood") || text.contains("project") || text.contains("program") ||
+        text.contains("game") || text.contains(".md") || text.contains(".sh") || text.contains(" script")) {
+        goals.push(.Code)
+    }
+    if write && (text.contains("use bash to ") || text.contains("run it with bash") || text.contains("run it in bash")) {
+        goals.push(.Bash)
+    }
+    goals
+}
+
+pub fn Workspace.can_attempt(ws: Workspace, goal: TaskGoal) -> bool {
+    if goal is .Bash { return ws.permission == "trusted" }
+    if goal is .Code { return ws.permission != "read-only" }
+    ws.allows(Action { tool: "blood", value: goal.gate() })
+}
+
+pub fn Workspace.task_hint(ws: Workspace, goal: TaskGoal, task: str) -> str needs { std.sys.Fs } {
+    if !ws.can_attempt(goal) {
+        let operation = if goal is .Bash { "Bash" } else if goal is .Code { "File changes" } else { "blood ${goal.gate()}" }
+        return "Permission denied: ${operation} disabled in ${ws.permission} mode."
+    }
+    if goal is .Bash { return "Use execute_bash_command and report its real output." }
+    if goal is .Code && ws.permission == "trusted" && (task.contains(".sh") || std.text.ascii_lower_str(task).contains("bash script")) {
+        return "Use create_file for a new script or read_file and edit_file for an existing one. Use execute_bash_command if asked to run it."
+    }
+    if !(goal is .Code) && !(goal is .Build) { return "Run the blood tool with command ${goal.gate()} and report its result." }
+    let hint = "Inspect the relevant files and implement requested changes with tools."
+    if ws.permission == "trusted" && !exists(std.path.join(ws.cwd, "package.blood")) && !exists(std.path.join(ws.cwd, "workspace.blood")) {
+        hint = "No root manifest. If creating a new Blood project here, start with new_project."
+    }
+    if goal is .Build { hint.push(" Use the blood tool with command build before finishing.") }
+    hint
+}
+
+/// The command log is historical. Only checks for the current revision count.
+/// Shell commands can change arbitrary files and invalidate prior results.
+pub fn Workspace.missing(ws: Workspace, goals: Vec<TaskGoal>) -> str {
+    let missing: Vec<str> = []
+    for goal in goals {
+        if goal is .Code {
+            if ws.changed.is_empty() { missing.push("Use the file tools to make the requested change.") }
+        } else if goal is .Bash {
+            let ran = for cmd in ws.commands { if cmd.tool == "execute_bash_command" { break true } } else { false }
+            if !ran { missing.push("Use execute_bash_command.") }
+        } else {
+            let command = "blood ${goal.gate()}"
+            if !ws.checks.contains("${command} passed") && !ws.checks.contains("${command} failed") {
+                missing.push("Run ${command} with the blood tool after your last edit or Bash command.")
+            }
+        }
+    }
+    std.text.join(missing, " ")
+}

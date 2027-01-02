@@ -1,17 +1,20 @@
 namespace micro_hct
 
-pub const USAGE: str = r#"Micro-HCT  ·  a microhematocrit local code for Blood
+pub const USAGE: str = r#"Micro-HCT  ·  local Blood coding agent
 
-  micro-hct [chat] [--workspace DIR] [--resume JOURNAL]
-  micro-hct run [--workspace DIR] [--resume JOURNAL] [--prompt TEXT | TEXT | -]
+  micro-hct [agent | chat] [--workspace DIR] [--permission MODE] [--resume JOURNAL]
+  micro-hct run [--workspace DIR] [--permission MODE] [--resume JOURNAL] [--prompt TEXT | TEXT | -]
   micro-hct doctor | status | menu | model install | runtime install
   micro-hct --version | --help
 
 Qwen 3.5 4B Blood Coding Agent is selected and loaded automatically.
-Type /menu in chat. A headless run reads stdin when its task is omitted."#
+Modes: trusted (default, runs Bash as you), workspace (files, check, lint), read-only.
+Set MICRO_HCT_PERMISSION or pass --permission. Use trusted only for projects you trust.
+Type /menu for commands. A headless run reads stdin when its task is omitted."#
 
 pub struct Options {
-    pub command: str = "chat",
+    pub command: str = "agent",
+    pub permission: Option<str> = .None,
     pub workspace: str = ".",
     pub resume: str = "",
     pub prompt: str = "",
@@ -21,12 +24,12 @@ pub fn parse(args: Vec<str>) -> Options fails { Problem } {
     let opts = Options {}
     let i = 0u64
     if args.is_empty() { return opts }
-    if args[0u64] != "--workspace" {
+    if args[0u64] != "--workspace" && args[0u64] != "--permission" && args[0u64] != "--resume" {
         opts.command = args[0u64].clone()
         i += 1u64
     }
     match opts.command {
-        "chat" | "run" => {},
+        "agent" | "chat" | "run" => {},
         "model" | "runtime" => {
             if args.len() == 2u64 && args[1u64] == "install" { return opts }
             fail Problem { msg: USAGE }
@@ -39,11 +42,17 @@ pub fn parse(args: Vec<str>) -> Options fails { Problem } {
     }
     while i < args.len() {
         let arg = args[i]
-        if arg == "--workspace" || arg == "--prompt" || arg == "--resume" {
+        if arg == "--workspace" || arg == "--prompt" || arg == "--resume" || arg == "--permission" {
             i += 1u64
             if i == args.len() || args[i].starts_with("--") { fail Problem { msg: "Missing value for ${arg}" } }
             if arg == "--workspace" { opts.workspace = args[i].clone() }
             else if arg == "--resume" { opts.resume = args[i].clone() }
+            else if arg == "--permission" {
+                if opts.permission.is_some() || !valid_permission(args[i]) {
+                    fail Problem { msg: "Specify one --permission mode: read-only, workspace or trusted." }
+                }
+                opts.permission = .Some(args[i].clone())
+            }
             else if opts.command == "run" && opts.prompt.is_empty() { opts.prompt = args[i].clone() }
             else { fail Problem { msg: USAGE } }
         } else if opts.command == "run" && opts.prompt.is_empty() && !arg.starts_with("--") {
@@ -61,7 +70,7 @@ priv fn status(cfg: Config, verify_files: bool) -> u8
     let available = exists(path)
     micro_hct.ui.print_text("Micro-HCT ${micro_hct.ui.VERSION}\n${REPO}\nGGUF  ${path}\nRuntime  ${bin ?? "missing"}\nContext  ${cfg.ctx}  ·  ${cfg.permission}")
     if !verify_files { return 0u8 }
-    if !available || bin.is_none() { fail Problem { msg: "Missing local files. Start chat to install automatically." } }
+    if !available || bin.is_none() { fail Problem { msg: "Missing local files. Start the agent to install automatically." } }
     verify_model(path)?
     let runtime = std.sys.command(bin ?? "")
     runtime.args = ["--version"]
@@ -77,12 +86,12 @@ priv fn start(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         micro_hct.ui.print_text("Micro-HCT ${micro_hct.ui.VERSION}")
         return 0u8
     }
-    let cfg = config()?
+    let cfg = config(opts.permission)?
     if opts.command == "status" || opts.command == "doctor" { return status(cfg, opts.command == "doctor")? }
     if opts.command == "model" { micro_hct.ui.print_text(ensure_model(cfg)?); return 0u8 }
     if opts.command == "runtime" { micro_hct.ui.print_text(ensure_runtime(cfg)?); return 0u8 }
     let cwd = directory(std.sys.cwd()?, opts.workspace)?
-    let interactive = opts.command == "chat"
+    let interactive = opts.command == "agent" || opts.command == "chat"
     let context = if opts.resume.is_empty() { "" } else { restore_context(opts.resume, cwd)? }
     let pending = opts.prompt.clone()
     if opts.command == "run" {

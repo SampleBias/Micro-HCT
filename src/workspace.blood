@@ -7,6 +7,7 @@ pub struct Workspace {
     pub reads: Map<str, str> = Map.new(),
     pub changed: Vec<str> = [],
     pub checks: Vec<str> = [],
+    pub commands: Vec<CommandRecord> = [],
 }
 
 pub fn directory(base: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
@@ -28,8 +29,12 @@ priv fn source(name: str) -> bool {
     name.ends_with(".blood") || name == "package.lock"
 }
 
-priv fn readable(name: str) -> bool {
-    source(name) || name.ends_with(".md")
+priv fn writable(name: str, trusted: bool) -> bool {
+    source(name) || (trusted && (name.ends_with(".sh") || name.ends_with(".md")))
+}
+
+priv fn readable(name: str, trusted: bool) -> bool {
+    writable(name, trusted) || name.ends_with(".md")
 }
 
 priv fn excluded(name: str) -> bool {
@@ -115,6 +120,7 @@ priv fn Workspace.edit(mut ws: Workspace, path: str, old: str, replacement: str)
 priv struct Scan {
     mode: str,
     query: str,
+    trusted: bool,
     output: str = "",
     visited: u64 = 0u64,
 }
@@ -130,12 +136,12 @@ priv fn Scan.walk(mut scan: Scan, dir: str, prefix: str, depth: u64) needs { std
         if entry.kind is .Dir {
             if scan.mode == "list_directory" { scan.output.push("${relative}/\n") }
             else { scan.walk(path, "${relative}/", depth + 1u64)? }
-        } else if entry.kind is .File && readable(entry.name) {
+        } else if entry.kind is .File && readable(entry.name, scan.trusted) {
             if scan.mode == "list_directory" {
                 scan.output.push("${relative}\n")
                 continue
             }
-            if !source(entry.name) { continue }
+            if !writable(entry.name, scan.trusted) { continue }
             let body = read_source(path) catch { Problem { .. } | std.sys.IoError { .. } => continue }
             if scan.mode == "add" {
                 scan.output.push("File ${relative}\n${clip(body, 6000u64)}\n")
@@ -154,11 +160,13 @@ priv fn Scan.walk(mut scan: Scan, dir: str, prefix: str, depth: u64) needs { std
 pub fn Workspace.inspect(mut ws: Workspace, tool: str, name: str, query: str = "", start_line: u64 = 1u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let path = ws.resolve(name)?
     if tool == "read_file" || (tool == "add" && std.sys.Fs.stat(path)?.kind is .File) {
-        if !readable(std.path.file_name(path) ?? "") { fail Problem { msg: "Read Blood source, package.lock or Markdown only." } }
+        if !readable(std.path.file_name(path) ?? "", ws.permission == "trusted") {
+            fail Problem { msg: "Read Blood source, package.lock or Markdown. Bash scripts require trusted mode." }
+        }
         return ws.read(path, start_line)?
     }
     if tool == "search_code" && query.is_empty() { fail Problem { msg: "Missing search query." } }
-    let scan = Scan { mode: tool.clone(), query: query.clone() }
+    let scan = Scan { mode: tool.clone(), query: query.clone(), trusted: ws.permission == "trusted" }
     scan.walk(path, "", 0u64)?
     if scan.visited >= 1000u64 { scan.output.push("[scan limit]\n") }
     if scan.output.is_empty() { "(no matches)" } else { clip(scan.output, 6000u64) }
@@ -166,9 +174,11 @@ pub fn Workspace.inspect(mut ws: Workspace, tool: str, name: str, query: str = "
 
 pub fn Workspace.change(mut ws: Workspace, action: Action) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let Action { tool, path: name, value: content, old, .. } = action.clone()
-    if ws.permission == "read-only" { fail Problem { msg: "Read-only session." } }
+    if !ws.allows(action) { fail Problem { msg: "Permission denied: read-only session." } }
     let path = ws.resolve(name)?
-    if !source(std.path.file_name(path) ?? "") { fail Problem { msg: "Only .blood files and package.lock can be written." } }
+    if !writable(std.path.file_name(path) ?? "", ws.permission == "trusted") {
+        fail Problem { msg: "Write .blood files and package.lock. Bash scripts and Markdown require trusted mode." }
+    }
     let verb = if tool == "create_file" { ws.create(path, content)? }
         else if tool == "edit_file" { ws.edit(path, old, content)? }
         else { fail Problem { msg: "Unknown operation." } }
