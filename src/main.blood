@@ -106,9 +106,6 @@ priv fn start(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     if interactive || opts.command == "menu" { menu(cwd, cfg.permission, header.cols) }
     if opts.command == "menu" { return 0u8 }
 
-    if interactive { micro_hct.ui.print_info("  Verifying ${MODEL} …") }
-    let bin = ensure_runtime(cfg)?
-    let model = ensure_model(cfg)?
     let log = journal(cfg) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Session directory unavailable. Continuing without a journal.")
@@ -118,28 +115,70 @@ priv fn start(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     let s = Session { context, ws: Workspace { cwd, permission: cfg.permission.clone() }, interactive, log, pending,
         reader: micro_hct.ui.StdinReader.new() }
     s.record("workspace", s.ws.cwd)
-    let cmd = model_command(cfg, bin, model)
+    let task = if interactive {
+        let .Some(line) = s.read_task(mut header, cfg) else { return 0u8 }
+        line
+    } else { s.pending.clone() }
+    if interactive { micro_hct.ui.print_info("  Verifying ${MODEL} …") }
+    let bin = ensure_runtime(cfg)?
+    let model = ensure_model(cfg)?
+    let worker: Option<std.sys.Command> = if interactive { worker_command(cfg, bin, model)? } else { .None }
+    let completion = model_command(cfg, bin, model)
+    let cmd = worker.clone() ?? completion
+    let persistent = worker.is_some()
     loop {
+        if task.is_empty() {
+            let .Some(next) = s.read_task(mut header, cfg) else { return 0u8 }
+            task = move next
+        }
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         defer std.sys.IoChild.abort(move child)
-        let _ = receive(mut child, .Loading, interactive)?
+        let _ = receive(mut child, .Loading, interactive) catch {
+            Problem { msg } => {
+                if !interactive { fail Problem { msg: move msg } }
+                micro_hct.ui.print_error(msg)
+                if persistent && msg != "Interrupted" {
+                    micro_hct.ui.print_warning("Retrying with llama-completion.")
+                    cmd = model_command(cfg, bin, model)
+                    persistent = false
+                } else { task = "" }
+                continue
+            },
+            _ => ?,
+        }
+        s.reset_model = false
+        s.model_unusable = false
         if !interactive {
-            let task = s.pending.clone()
             let answer = s.task(mut child, task) catch {
                 Problem { msg } => return s.report(msg, true),
                 std.sys.IoError { kind, path } => return s.report("${kind} at ${path}", true),
             }
             return s.report(answer, false)
         }
-        if !s.chat(mut child, mut header, cfg)? { break }
+        micro_hct.ui.print_success("Qwen 3.5 ready")
+        loop {
+            if !s.reply(mut child, task, persistent) { return 0u8 }
+            if s.model_unusable {
+                task = ""
+                break
+            }
+            let .Some(next) = s.read_task(mut header, cfg) else {
+                child.close_stdin()
+                let _ = child.wait_within(250_000_000u64)?
+                return 0u8
+            }
+            task = move next
+            if s.reset_model && !persistent { break }
+        }
     }
-    0u8
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.os.ExitCleanup, std.os.Libc } {
         std.sys.Process.ignore_sigpipe()
-        let opts = parse(std.os.args()) catch {
+        let args = std.os.args()
+        if args.get_cloned(0u64) == .Some("--qwen-worker") { return provide { QwenNative } { run_worker(args) } }
+        let opts = parse(args) catch {
             Problem { msg } => { std.sys.Stdio.eprintln(msg); return 2u8 }
         }
         start(opts) catch {

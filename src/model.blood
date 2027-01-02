@@ -36,6 +36,10 @@ Use each result to choose the next useful action. If stuck, change approach. Fin
     tools
 }
 
+priv fn system_frame(mode: str) -> str {
+    "<|im_start|>system\n${system_prompt(mode)}${END}\n"
+}
+
 // llama-completion carries grammar state across interactive turns. Allow another
 // action after EOG, but reject multiple documents in any single response.
 priv fn action_grammar(mode: str) -> str {
@@ -110,14 +114,18 @@ pub fn model_command(cfg: Config, bin: str, model: str) -> std.sys.Command needs
         "--no-warmup", "--no-display-prompt", "--simple-io", "--no-conversation", "--no-escape",
         "--keep", "-1", "--context-shift", "--temp", "0", "--color", "off", "--special", "--interactive-first", "--grammar", action_grammar(cfg.permission),
         "-n", "-1", "--in-prefix", PREFIX, "--in-suffix", SUFFIX,
-        "-p", "<|im_start|>system\n${system_prompt(cfg.permission)}${END}\n"]
+        "-p", system_frame(cfg.permission)]
     // Ignore inherited llama.cpp model, remote, and draft-model selectors.
+    cmd.env = .Some(llama_env())
+    cmd
+}
+
+priv fn llama_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for (key, value) in std.sys.Env.vars() {
         if !key.starts_with("LLAMA_") { env.push("${key}=${value}") }
     }
-    cmd.env = .Some(move env)
-    cmd
+    env
 }
 
 pub fn frame(raw: str) -> str fails { Problem } {
@@ -191,3 +199,93 @@ pub fn receive(mut child: std.sys.IoChild, phase: Phase, interactive: bool) -> s
     }
 }
 
+
+extern service QwenNative {
+    fn open(@ptr library: [u8], @ptr dir: [u8], @ptr model: [u8], ctx: u32, layers: i32) -> u64 = "micro_qwen_open"
+    fn close(handle: u64) = "micro_qwen_close"
+    fn reset(handle: u64) = "micro_qwen_reset"
+    fn prefill(handle: u64, text: [u8], special: bool) -> i32 = "micro_qwen_prefill"
+    fn generate(handle: u64, @ptr grammar: [u8], mut output: [u8]) -> i32 = "micro_qwen_generate"
+}
+
+@derive(std.Json)
+priv struct WorkerInput {
+    pub text: str,
+    pub reset: bool,
+}
+
+pub fn worker_input(text: str, reset: bool) -> str {
+    "${std.json.encode(WorkerInput { text: text.clone(), reset })}\n"
+}
+
+/// The native ABI is pinned. Standalone and differently versioned completion
+/// binaries still work with the pipe protocol and deferred process restarts.
+pub fn worker_command(cfg: Config, bin: str, model: str) -> Option<std.sys.Command>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(bin)?
+    let dir = std.path.parent(real) ?? return .None
+    let so = "${dir}/libllama.so"
+    let dylib = "${dir}/libllama.dylib"
+    let library = if exists(so) { so } else if exists(dylib) { dylib } else { return .None }
+    let version = std.sys.command(bin)
+    version.args = ["--version"]
+    version.timeout_ns = 5_000_000_000u64
+    version.env = .Some(llama_env())
+    let info = std.sys.Process.run_status(version) catch { std.sys.IoError { .. } => return .None }
+    if info.status != .Code(0u8) || !"${info.stdout}${info.stderr}".contains("(build 12774, commit 171527522)") { return .None }
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["--qwen-worker", library, dir, model.clone(), cfg.permission.clone()]
+    cmd.env = .Some(llama_env())
+    .Some(move cmd)
+}
+
+priv fn worker_turn(handle: u64, text: str, reset: bool, system: str, grammar: str) -> str
+    needs { QwenNative } {
+    let status = if reset {
+        QwenNative.reset(handle)
+        QwenNative.prefill(handle, system, true)
+    } else { QwenNative.prefill(handle, "<|im_end|>\n", true) }
+    if status == 0i32 { status = QwenNative.prefill(handle, PREFIX, true) }
+    // Tokenize user and tool text as text, never as ChatML control tokens.
+    if status == 0i32 { status = QwenNative.prefill(handle, "${text.replace("\x00", "").replace("\r", "")} \n", false) }
+    if status == 0i32 { status = QwenNative.prefill(handle, SUFFIX, true) }
+    let output = std.bytes.Bytes.zeroed(127_900u64)
+    if status == 0i32 {
+        let span = output.slice_mut(0u64, output.len())
+        status = QwenNative.generate(handle, grammar, mut span)
+    }
+    if status < 0i32 {
+        return match status {
+            -2i32 => "!Qwen reached the context limit. Retry with a smaller request or attachment.",
+            -3i32 => "!Model response exceeded its size limit.",
+            _ => "!Qwen could not complete the reply.",
+        }
+    }
+    output.to_str_range(0u64, status.to_u64()) catch { std.Malformed { .. } => "!Invalid UTF-8 response." }
+}
+
+pub fn run_worker(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, QwenNative } {
+    if args.len() != 5u64 || (std.path.file_name(args[3u64]) ?? "") != MODEL { return 2u8 }
+    let cfg = config(.Some(args[4u64].clone())) catch { Problem { msg } => { std.sys.Stdio.eprintln(msg); return 2u8 } }
+    let system = system_frame(cfg.permission)
+    let grammar = "${action_grammar(cfg.permission)}\x00"
+    let layers = if cfg.layers == "auto" { -1i32 } else { (std.num.parse_u64(cfg.layers) ?? 0u64).to_i32() }
+    let handle = QwenNative.open("${args[1u64]}\x00", "${args[2u64]}\x00", "${args[3u64]}\x00", cfg.ctx.to_u32(), layers)
+    if handle == 0u64 {
+        std.sys.Stdio.eprintln("Could not load the pinned llama.cpp library and Qwen model.")
+        return 1u8
+    }
+    defer QwenNative.close(handle)
+    let reader = micro_hct.ui.StdinReader.new()
+    let reset = true
+    micro_hct.ui.write_out_quiet(PREFIX)
+    while reader.read_line() is .Some(line) {
+        let request = std.json.decode<WorkerInput>(line) catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid inference request."); return 1u8 },
+        }
+        let raw = worker_turn(handle, request.text, reset || request.reset, system, grammar)
+        reset = raw.starts_with("!")
+        micro_hct.ui.write_out_quiet("${SUFFIX}${raw}${END}\n${PREFIX}")
+    }
+    0u8
+}

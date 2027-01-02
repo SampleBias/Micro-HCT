@@ -28,7 +28,7 @@ The build needs LLD and Clang 16+ on x86-64. On Linux and macOS ARM64, use Clang
 ./start-micro-hct.sh --workspace /path/to/blood-project
 ```
 
-The launcher builds the Blood binary when needed. Without `--workspace`, it opens the current folder. The default command is `agent`. The old `chat` command opens the same session. Run `./micro-hct menu` to preview the tools without loading the model. Wait for **Qwen 3.5 ready** and type a task.
+The launcher builds the Blood binary when needed. Without `--workspace`, it opens the current folder. The default command is `agent`. The old `chat` command opens the same session. Type a coding request to load Qwen. Shell commands and the menu are available immediately.
 
 ```text
 You [hello]> Use Bash to show the current directory and git status.
@@ -51,7 +51,7 @@ work="$(mktemp -d)"
 1. Micro-HCT looks for `llama-completion` on PATH, in its own data directory, or in the existing Syndicoder runtime cache. Otherwise it installs the [llama.cpp b12774](https://github.com/ggml-org/llama.cpp/releases/tag/b12774) archive after checking its GitHub release digest. The Linux automatic install uses the CPU build. Set `MICRO_HCT_LLAMA` to an accelerator-enabled executable for GPU support.
 2. It checks its own model cache and the exact LM Studio path under `~/.lmstudio/models/S4MPL3BI4S/Qwen3.5-4B-Blood-Coding-Agent-GGUF/`. If missing, it fetches only `Qwen3.5-4B-Blood-Coding-Agent-Q4_K_M.gguf` from that Hugging Face repository. Interrupted model transfers resume. The vision projector is unnecessary for code.
 3. It verifies the 2,741,249,088-byte file against SHA-256 `0e9ce5f768bc12b33639871930cc6669dfd0532d612f4172e770af96c89076e8`, pinned from the local Q4_K_M file. A mismatch stops startup.
-4. The Blood client starts a persistent offline llama.cpp process and exchanges ChatML over pipes. No account, API key, HTTP server, or model picker is required. Startup may take some time on CPU.
+4. On the first coding request, the Blood client starts an offline worker with the matching llama.cpp shared library from the pinned release. The worker keeps Qwen loaded while the client clears conversation state on workspace changes and `/clear`. The worker uses pipes and needs no account, API key, or server. Standalone or differently versioned `llama-completion` overrides still work and restart on the first coding request after a context reset.
 
 `./micro-hct runtime install` and `./micro-hct model install` prepare the two dependencies separately. `./micro-hct doctor` checks the runtime and verifies the cached model. `./micro-hct status` prints paths without downloading.
 

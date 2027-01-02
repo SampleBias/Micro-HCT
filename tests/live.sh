@@ -22,10 +22,13 @@ grep -qF 'blood check passed' "$work/report"
 (cd "$work" && blood check)
 echo "Live Blood edit passed."
 
-# Switch from a greeting to real commands and back in one model process.
+# Navigate locally, switch Blood workspaces and clear the conversation while
+# there is a live model. Bash must use the final directory and the worker must
+# report ready just once.
 unset MICRO_HCT_PERMISSION
 export XDG_STATE_HOME="$work/chat-state"
-printf '%s\n' 'hello' 'Use Bash to run pwd and report the current path.' \
+printf '%s\n' 'hello' '!' 'cd src' 'ls' 'exit' \
+  'Use Bash to run pwd and report the current path.' '/cd ..' '/clear' \
   'Can you build the project?' 'Thanks!' 'exit' |
   "$root/micro-hct" agent --workspace "$work" >"$work/chat" 2>&1
 log=("$XDG_STATE_HOME"/micro-hct/sessions/*.jsonl)
@@ -37,7 +40,7 @@ if [[ $(grep -c 'Qwen 3.5 ready' "$work/chat") != 1 ]] ||
      /"role":"call"/ && /execute_bash_command/ && turn == 2 { shell++ }
      /"role":"tool"/ && /blood build passed/ && turn == 3 { built++ }
      END { exit !(answers == 4 && !wrong && shell && built) }
-   ' "${log[0]}" || ! grep -Fq "bash passed (exit 0)\\n$work" "${log[0]}"; then
+   ' "${log[0]}" || ! grep -Fq "bash passed (exit 0)\\n$work/src" "${log[0]}"; then
   cat "$work/chat" >&2
   exit 1
 fi

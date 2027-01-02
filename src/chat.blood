@@ -35,23 +35,29 @@ pub fn menu(cwd: str, permission: str, cols: u64) needs { std.sys.Env, std.sys.S
     micro_hct.ui.write_out_quiet(out)
 }
 
-priv fn Session.navigate(mut s: Session, raw: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn Session.navigate(mut s: Session, raw: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let path = if raw.is_empty() { "~" } else { unquote_shell_word(raw) }
     let cwd = directory(s.ws.cwd, path)?
-    s.ws = Workspace { cwd, permission: s.ws.permission.clone() }
-    s.context = ""
-    s.used = 0u64
-    s.record("workspace", s.ws.cwd)
+    if cwd != s.ws.cwd {
+        s.ws = Workspace { cwd, permission: s.ws.permission.clone() }
+        s.reset_context()
+    }
     micro_hct.ui.display_cwd(s.ws.cwd)
-    true
 }
 
-priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bool
+priv fn Session.reset_context(mut s: Session) needs { std.sys.Fs, std.sys.Stdio } {
+    s.context = ""
+    s.reset_model = true
+    s.record("workspace", s.ws.cwd)
+    s.used = 0u64
+}
+
+priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { Problem, std.sys.IoError } {
     if s.shell || line.starts_with("!") {
         let script = if s.shell { line.clone() } else { line[1u64..line.len()].trim() }
-        if script == "exit" || script == "quit" { s.shell = false; return false }
-        if script.is_empty() { s.shell = true; return false }
+        if script == "exit" || script == "quit" { s.shell = false; return }
+        if script.is_empty() { s.shell = true; return }
         if script == "cd" { return s.navigate("")? }
         if script.starts_with("cd ") { return s.navigate(script[3u64..script.len()].trim())? }
         let cmd = std.sys.command("bash")
@@ -62,7 +68,7 @@ priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bo
         s.ws.reads = Map.new()
         s.ws.checks.clear()
         if std.sys.Process.run_status(cmd)?.status != .Code(0u8) { micro_hct.ui.print_warning("Command failed.") }
-        return false
+        return
     }
     if line == "/menu" || line == "/help" || line == "1" {
         menu(s.ws.cwd, cfg.permission, cols)
@@ -73,12 +79,9 @@ priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bo
     } else if line.starts_with("/cd ") {
         return s.navigate(line[4u64..line.len()].trim())?
     } else if line == "/clear" {
-        s.context = ""
         s.ws.reads = Map.new()
-        s.used = 0u64
-        s.record("workspace", s.ws.cwd)
+        s.reset_context()
         micro_hct.ui.print_info("Conversation cleared.")
-        return true
     } else if line.starts_with("/add ") {
         let name = unquote_shell_word(line[5u64..line.len()].trim())
         let body = s.ws.inspect("add", name)?
@@ -106,48 +109,56 @@ priv fn Session.command(mut s: Session, line: str, cfg: Config, cols: u64) -> bo
     } else {
         fail Problem { msg: "Unknown command. Use /menu." }
     }
-    false
 }
 
-/// A restart drops the old model context on workspace changes, clear and interruption.
-pub fn Session.chat(mut s: Session, mut child: std.sys.IoChild, mut header: micro_hct.ui.LaunchHeader, cfg: Config) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
-    micro_hct.ui.print_success("Qwen 3.5 ready")
+/// Process local commands without requiring a running inference process.
+pub fn Session.read_task(mut s: Session, mut header: micro_hct.ui.LaunchHeader, cfg: Config) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     loop {
         let folder = std.path.file_name(s.ws.cwd) ?? s.ws.cwd.clone()
         let line = if !s.pending.is_empty() { std.mem.take(mut s.pending) } else {
             let .Some(input) = micro_hct.ui.read_prompt(mut s.reader, mut header, LABEL, cfg.permission, s.shell,
-                s.used, cfg.ctx, s.ws.cwd, folder, s.history) else { return false }
+                s.used, cfg.ctx, s.ws.cwd, folder, s.history) else { return .None }
             input.trim()
         }
         if line.is_empty() { continue }
-        if !s.shell && (line == "exit" || line == "quit" || line == "/exit") { return false }
+        if !s.shell && (line == "exit" || line == "quit" || line == "/exit") { return .None }
         s.history.push(line.clone())
         if s.shell || line.starts_with("/") || line.starts_with("!") || line == "pwd" || line == "1" {
-            let restart = s.command(line, cfg, header.cols) catch {
-                Problem { msg } => { micro_hct.ui.print_error(msg); false },
-                std.sys.IoError { kind, path } => { micro_hct.ui.print_error("${kind} at ${path}"); false },
+            s.command(line, cfg, header.cols) catch {
+                Problem { msg } => { micro_hct.ui.print_error(msg) },
+                std.sys.IoError { kind, path } => { micro_hct.ui.print_error("${kind} at ${path}") },
             }
-            if restart {
-                if line == "/clear" { header.clear_work() }
-                return true
-            }
+            if !s.shell && line == "/clear" { header.clear_work() }
             continue
         }
-        let answer = s.task(mut child, line) catch {
-            Problem { msg } => {
-                if msg == "Interrupted" {
-                    micro_hct.ui.print_warning("Interrupted. Enter guidance, or press Enter to continue.")
-                    let .Some(guide) = micro_hct.ui.prompt_line(mut s.reader, "Guide [${folder}]>") else { return false }
-                    s.pending = "${line}\nResume after interruption. Re-read current files. Guidance: ${guide}"
-                } else { micro_hct.ui.print_error(msg) }
-                s.used = 0u64
-                return true
-            },
-            _ => ?,
-        }
-        let md = micro_hct.ui.MarkdownStream.new()
-        md.push_chunk(answer)
-        md.finish()
+        return .Some(move line)
     }
+}
+
+/// Return false when the user closes input during steering.
+pub fn Session.reply(mut s: Session, mut child: std.sys.IoChild, line: str, persistent: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let answer = s.task(mut child, line, persistent) catch {
+        Problem { msg } => {
+            if msg == "Interrupted" {
+                let folder = std.path.file_name(s.ws.cwd) ?? s.ws.cwd.clone()
+                micro_hct.ui.print_warning("Interrupted. Enter guidance, or press Enter to continue.")
+                let .Some(guide) = micro_hct.ui.prompt_line(mut s.reader, "Guide [${folder}]>") else { return false }
+                s.pending = "${line}\nResume after interruption. Re-read current files. Guidance: ${guide}"
+            } else { micro_hct.ui.print_error(msg) }
+            s.used = 0u64
+            s.reset_model = true
+            return true
+        },
+        std.sys.IoError { kind, path } => {
+            micro_hct.ui.print_error("${kind} at ${path}")
+            s.reset_model = true
+            return true
+        },
+    }
+    let md = micro_hct.ui.MarkdownStream.new()
+    md.push_chunk(answer)
+    md.finish()
+    true
 }

@@ -90,6 +90,13 @@ else
 fi
 EOF
 chmod +x "$scratch/bin/"*
+mkdir -p src/sub
+printf '!\nls\ncd src/sub\npwd\ncd ..\nexit\n/clear\nexit\n' |
+  MICRO_HCT_OFFLINE=1 "$bin" >"$scratch/shell-only"
+grep -Fxq "  Working in $scratch/project/src/sub" "$scratch/shell-only"
+grep -Fxq "  Working in $scratch/project/src" "$scratch/shell-only"
+if grep -Eq 'Verifying|Qwen 3.5 ready' "$scratch/shell-only"; then exit 1; fi
+[[ ! -f "$LOG" ]]
 if MICRO_HCT_OFFLINE=1 "$bin" model install 2>/dev/null; then exit 1; fi
 [[ ! -f "$LOG" ]]
 if FAKE_SHA=wrong "$bin" model install 2>/dev/null; then exit 1; fi
@@ -110,6 +117,7 @@ grep -q 'auto-selected' "$scratch/chat"
 grep -Fq 'trusted · auto-run Bash as your user' "$scratch/chat"
 grep -q 'new_project  execute_bash_command' "$scratch/chat"
 grep -q 'You \[project\]' "$scratch/chat"
+if grep -Eq 'Verifying|Qwen 3.5 ready' "$scratch/chat"; then exit 1; fi
 MICRO_HCT_PERMISSION=read-only "$bin" menu >"$scratch/read-only"
 grep -q 'agent Bash off' "$scratch/read-only"
 if grep -Eq 'execute_bash_command|edit_file' "$scratch/read-only"; then exit 1; fi

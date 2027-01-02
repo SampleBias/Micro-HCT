@@ -23,6 +23,8 @@ pub struct Session {
     pub used: u64 = 0u64,
     pub context: str = "",
     pub pending: str = "",
+    pub reset_model: bool = false,
+    pub model_unusable: bool = false,
     pub history: Vec<str> = [],
     pub shell: bool = false,
     pub reader: micro_hct.ui.StdinReader,
@@ -72,7 +74,7 @@ priv fn Action.label(action: Action) -> str {
     }
 }
 
-pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> str
+pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str, persistent: bool = false) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.os.Libc }
     fails { std.sys.IoError, Problem } {
     let origin: CommandOrigin = if s.interactive { .Interactive } else { .Headless }
@@ -99,8 +101,13 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> st
             s.record("feedback", feedback)
             input.push("\nCurrent task: ${clip(task, 1000u64)}\n${feedback}")
         }
-        child.write_all(input_line(input))?
-        let raw = receive(mut child, .Reply, s.interactive)?
+        let message = if persistent { worker_input(input, s.reset_model) } else { input_line(input) }
+        s.reset_model = false
+        child.write_all(message) catch { err => { s.model_unusable = true; fail err } }
+        let raw = receive(mut child, .Reply, s.interactive) catch {
+            err => { s.model_unusable = true; fail err },
+        }
+        if persistent && raw.starts_with("!") { fail Problem { msg: raw[1u64..raw.len()].clone() } }
         let action = decode_action(raw) catch {
             std.json.Bad { .. } => fail Problem { msg: "Invalid JSON from Qwen. No tool was run for this reply." },
             _ => ?,
