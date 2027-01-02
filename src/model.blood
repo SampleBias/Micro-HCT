@@ -31,7 +31,7 @@ priv fn system_prompt(mode: str) -> str {
     else if mode == "workspace" { tools.push("\nWorkspace mode. Only file tools and blood check or lint are available.") }
     else { tools.push("\nRead-only. Only inspect files and answer.") }
     tools.push(r#"
-After tools, continue until the task is done. Summarize changes and actual results in one or two sentences. Answer general questions briefly. For greetings or thanks answer with just a few words, no introduction or tools.
+Use each result to choose the next useful action. If stuck, change approach. Finish only when the task is done or blocked. Summarize changes and actual results in one or two sentences. Answer general questions briefly. For greetings or thanks answer with just a few words, no introduction or tools.
 {"tool":"answer","text":"Short response"}"#)
     tools
 }
@@ -55,6 +55,7 @@ string ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\/bfnrt])* "\""
     grammar
 }
 
+@derive(std.Eq)
 pub struct Action {
     pub tool: str,
     pub path: str = "",

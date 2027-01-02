@@ -100,20 +100,96 @@ pub fn Workspace.task_hint(ws: Workspace, goal: TaskGoal, task: str) -> str need
 
 /// The command log is historical. Only checks for the current revision count.
 /// Shell commands can change arbitrary files and invalidate prior results.
+pub fn Workspace.has_check(ws: Workspace, command: str) -> bool {
+    ws.checks.contains("${command} passed") || ws.checks.contains("${command} failed")
+}
+
 pub fn Workspace.missing(ws: Workspace, goals: Vec<TaskGoal>) -> str {
     let missing: Vec<str> = []
-    for goal in goals {
-        if goal is .Code {
-            if ws.changed.is_empty() { missing.push("Use the file tools to make the requested change.") }
-        } else if goal is .Bash {
-            let ran = for cmd in ws.commands { if cmd.tool == "execute_bash_command" { break true } } else { false }
-            if !ran { missing.push("Use execute_bash_command.") }
-        } else {
-            let command = "blood ${goal.gate()}"
-            if !ws.checks.contains("${command} passed") && !ws.checks.contains("${command} failed") {
-                missing.push("Run ${command} with the blood tool after your last edit or Bash command.")
-            }
-        }
+    if goals.contains(.Code) && ws.changed.is_empty() { missing.push("Use the file tools to make the requested change.") }
+    if goals.contains(.Bash) {
+        let ran = for cmd in ws.commands { if cmd.tool == "execute_bash_command" { break true } } else { false }
+        if !ran { missing.push("Use execute_bash_command.") }
     }
+    let checks: Vec<str> = []
+    for goal in [TaskGoal.Check, TaskGoal.Lint, TaskGoal.Test, TaskGoal.Build] {
+        if !goals.contains(goal) { continue }
+        let command = "blood ${goal.gate()}"
+        if !ws.has_check(command) { checks.push(move command) }
+    }
+    if !checks.is_empty() { missing.push("Run ${std.text.join(checks, ", ")} with the blood tool after changes.") }
     std.text.join(missing, " ")
+}
+
+priv struct TaskPlan {
+    goals: Vec<TaskGoal>,
+    failed_writes: Vec<str> = [],
+    reminder: str = "",
+    starter: bool = false,
+}
+
+pub fn TaskPlan.next(plan: TaskPlan, ws: Workspace) -> str {
+    if !plan.failed_writes.is_empty() {
+        return "Failed file changes still need correction. Use a fresh read and a small exact edit: ${clip(std.text.join(plan.failed_writes, ", "), 200u64)}."
+    }
+    if !ws.changed.is_empty() && ws.failure(true) is .Some(failed) && failed.exit_code.is_some() {
+        if ws.checks.contains("${failed.command} failed") {
+            if ws.repeated_diagnostic() { return "" }
+            return "Read the affected file again. Fix the diagnostic if related to your change, then rerun ${failed.command}. Otherwise report the blocker."
+        }
+        return "Rerun ${failed.command} to verify the repair."
+    }
+    ws.missing(plan.goals)
+}
+
+pub fn TaskPlan.feedback(plan: TaskPlan, ws: Workspace, remaining: u64) -> str {
+    let state = "Turns left: ${remaining}."
+    if !ws.changed.is_empty() { state.push(" Changed: ${clip(std.text.join(ws.changed, ", "), 200u64)}.") }
+    if !ws.checks.is_empty() { state.push(" Results: ${std.text.join(ws.checks, ", ")}.") }
+    let next = plan.next(ws)
+    if !next.is_empty() { state.push(" Next: ${next}") }
+    else if !ws.changed.is_empty() && ws.repeated_diagnostic() {
+        state.push(" Same diagnostic again. Change approach or report the blocker. Avoid unrelated edits.")
+    }
+    if plan.starter {
+        state.push(" The generated main.blood is still the starter. For custom behavior, read it and edit the relevant function and test before verification. Keep the working entry point. Match requested text exactly, including case and newline.")
+    }
+    state
+}
+
+@derive(std.Eq)
+priv struct Observation {
+    action: Action,
+    result: str,
+}
+
+priv struct LoopGuard {
+    history: Vec<Observation> = [],
+    redirected: bool = false,
+}
+
+pub fn LoopGuard.allow(mut guard: LoopGuard, action: Action) -> bool fails { Problem } {
+    let n = guard.history.len()
+    if n == 0u64 { return true }
+    let last = guard.history[n - 1u64]
+    let shell = action.tool == "execute_bash_command"
+    let shell_gate = shell && blood_gate(action.value)
+    let cycling = for offset in 1u64..n {
+        let i = n - offset
+        let prior = guard.history[i].action
+        // An arbitrary shell command can change files without changing its output.
+        if prior.tool == "execute_bash_command" && (!shell || (shell_gate && !blood_gate(prior.value))) { break false }
+        if guard.history[i - 1u64] == last && prior == action { break true }
+    } else { false }
+    if last.action != action && !cycling { return true }
+    if guard.redirected { fail Problem { msg: "Stopped repeated tool calls without progress." } }
+    guard.redirected = true
+    false
+}
+
+pub fn LoopGuard.observe(mut guard: LoopGuard, action: Action, result: str, changed: bool) {
+    if changed { guard.history.clear() }
+    let step = Observation { action: action.clone(), result: result.clone() }
+    if !guard.history.contains(step) { guard.redirected = false }
+    guard.history.push(move step)
 }

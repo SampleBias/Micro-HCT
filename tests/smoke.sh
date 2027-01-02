@@ -162,6 +162,7 @@ cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
 {"tool":"execute_bash_command","command":"pwd"}
 {"tool":"edit_file","path":"src/main.blood","old":"sample","new":"changed"}
 {"tool":"answer","text":"Done."}
+{"tool":"answer","text":"Still done."}
 EOF
 if "$bin" run "edit with a stale read" >"$scratch/stale"; then exit 1; fi
 grep -q 'Use read_file before editing' "$scratch/stale"
@@ -173,8 +174,10 @@ cat >"$scratch/bin/blood" <<'EOF'
 #!/usr/bin/env bash
 set -eu
 if [[ $* == 'build --help' ]]; then echo 'usage: blood build'; exit 0; fi
+if [[ $* == check ]]; then exit 0; fi
 [[ $# == 1 && $1 == build ]]
 cat src/main.blood >>builds
+if grep -q 'namespace broken' src/main.blood; then echo 'invalid namespace'; exit 1; fi
 [[ ! -e fail-build ]]
 EOF
 chmod +x "$scratch/bin/blood"
@@ -259,6 +262,130 @@ EOF
 "$bin" run "Build this project." >"$scratch/bash-write"
 grep -q 'Rebuilt after Bash' "$scratch/bash-write"
 [[ $(tail -n2 builds) == $'namespace app\nnamespace after' ]]
+
+# An early answer after a failed build must leave room to fix and verify it.
+: >"$MICRO_HCT_TEST_STEPS.inputs"
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"edit_file","path":"src/main.blood","old":"after","new":"broken"}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Looks good."}
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"edit_file","path":"src/main.blood","old":"broken","new":"fixed"}
+{"tool":"answer","text":"Fixed."}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Verified."}
+EOF
+"$bin" run "Edit src/main.blood and build it." >"$scratch/repair-loop"
+grep -q 'Unresolved result: blood build failed.*invalid namespace.*rerun blood build' "$MICRO_HCT_TEST_STEPS.inputs"
+grep -q 'Edited src/main.blood.*Rerun blood build' "$MICRO_HCT_TEST_STEPS.inputs"
+grep -q '"answer":"Verified."' "$scratch/repair-loop"
+grep -q '"checks":\["blood build passed"\]' "$scratch/repair-loop"
+[[ $(tail -n2 builds) == $'namespace broken\nnamespace fixed' ]]
+
+# Identical shell output can hide a second change. Check its result before
+# classifying the next repair attempt as a cycle.
+cat >repair.sh <<'EOF'
+sed -i -e 's/broken/fixed/' -e 's/start/broken/' src/main.blood
+EOF
+for tool in '{"tool":"blood","command":"build"}' '{"tool":"execute_bash_command","command":"blood build"}'; do
+  echo 'namespace start' >src/main.blood
+  cat >"$MICRO_HCT_TEST_STEPS" <<EOF
+{"tool":"execute_bash_command","command":"bash repair.sh"}
+$tool
+{"tool":"execute_bash_command","command":"bash repair.sh"}
+$tool
+{"tool":"answer","text":"Verified."}
+EOF
+  "$bin" run "Build this project." >"$scratch/silent-repair"
+  grep -q '"checks":\["blood build passed"\]' "$scratch/silent-repair"
+  [[ $(tail -n2 builds) == $'namespace broken\nnamespace fixed' ]]
+done
+
+# A fresh check can precede the build, even when the build runs through Bash.
+echo 'namespace start' >src/main.blood
+for i in 1 2; do
+  echo '{"tool":"execute_bash_command","command":"bash repair.sh"}'
+  echo '{"tool":"blood","command":"check"}'
+  echo '{"tool":"execute_bash_command","command":"blood build"}'
+done >"$MICRO_HCT_TEST_STEPS"
+echo '{"tool":"answer","text":"Verified."}' >>"$MICRO_HCT_TEST_STEPS"
+"$bin" run "Build this project." >"$scratch/check-before-build"
+grep -q '"checks":\["blood build passed"\]' "$scratch/check-before-build"
+[[ $(tail -n2 builds) == $'namespace broken\nnamespace fixed' ]]
+
+echo 'namespace start' >src/main.blood
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"execute_bash_command","command":"bash repair.sh"}
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"execute_bash_command","command":"bash repair.sh"}
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"edit_file","path":"src/main.blood","old":"fixed","new":"verified"}
+{"tool":"answer","text":"Edited after repair."}
+EOF
+"$bin" run "Edit src/main.blood after running the repair script." >"$scratch/reread"
+[[ $(cat src/main.blood) == 'namespace verified' ]]
+
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"edit_file","path":"./src//main.blood","old":"verified","new":"corrected"}
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"edit_file","path":"src/main.blood","old":"verified","new":"corrected"}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Verified."}
+EOF
+"$bin" run "Edit src/main.blood and build it." >"$scratch/path-repair"
+grep -q '"answer":"Verified."' "$scratch/path-repair"
+grep -q 'namespace corrected' src/main.blood
+
+# Repeated assertions of success cannot turn a failed check into a pass.
+touch fail-build
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"read_file","path":"src/main.blood"}
+{"tool":"edit_file","path":"src/main.blood","old":"corrected","new":"demo"}
+{"tool":"blood","command":"build"}
+{"tool":"answer","text":"Built."}
+{"tool":"answer","text":"Done."}
+EOF
+if "$bin" run "Edit src/main.blood and build it." >"$scratch/unresolved"; then exit 1; fi
+grep -q '"status":"check_failed".*"answer":"blood build failed' "$scratch/unresolved"
+
+for i in {1..3}; do
+  echo '{"tool":"execute_bash_command","command":"bash repair.sh"}'
+  echo '{"tool":"blood","command":"build"}'
+done >"$MICRO_HCT_TEST_STEPS"
+if "$bin" run "Build this project." >"$scratch/ineffective"; then exit 1; fi
+grep -q 'without progress' "$scratch/ineffective"
+[[ $(grep -o '"command":"blood build"' "$scratch/ineffective" | wc -l) == 2 ]]
+
+# A repeated call is skipped before dispatch. A different action can recover.
+cat >"$MICRO_HCT_TEST_STEPS" <<'EOF'
+{"tool":"execute_bash_command","command":"echo once >>actions"}
+{"tool":"execute_bash_command", "command":"echo once >>actions"}
+{"tool":"execute_bash_command","command":"cat actions"}
+{"tool":"answer","text":"Recovered."}
+EOF
+"$bin" run "Use Bash" >"$scratch/redirected"
+[[ $(cat actions) == once ]]
+grep -q 'Repeated tool call skipped' "$MICRO_HCT_TEST_STEPS.inputs"
+grep -q '"answer":"Recovered."' "$scratch/redirected"
+
+: >"$MICRO_HCT_TEST_STEPS.inputs"
+for i in {1..3}; do
+  echo '{"tool":"list_directory","path":"."}'
+  echo '{"tool":"read_file","path":"src/main.blood"}'
+done >"$MICRO_HCT_TEST_STEPS"
+if "$bin" run --permission read-only "Inspect the project" >"$scratch/cycle"; then exit 1; fi
+grep -q 'without progress' "$scratch/cycle"
+[[ $(wc -l <"$MICRO_HCT_TEST_STEPS.inputs") == 5 ]]
+
+: >"$MICRO_HCT_TEST_STEPS.inputs"
+for i in {1..24}; do
+  printf '{"tool":"search_code","query":"needle%s"}\n' "$i"
+done >"$MICRO_HCT_TEST_STEPS"
+if "$bin" run --permission read-only "Inspect the project" >"$scratch/limit"; then exit 1; fi
+grep -q '24-step task limit' "$scratch/limit"
+[[ $(wc -l <"$MICRO_HCT_TEST_STEPS.inputs") == 24 ]]
+grep -q 'Turns left: 1\.' "$MICRO_HCT_TEST_STEPS.inputs"
 
 echo '{"tool":"answer","text":"Hi!"}' >"$MICRO_HCT_TEST_STEPS"
 "$bin" run "Hello" >"$scratch/hello"

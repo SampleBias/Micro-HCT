@@ -72,7 +72,11 @@ work="$(mktemp -d)"
 
 ## Agent tools and permissions
 
-The agent calls one tool at a time and can take up to 24 model turns per task. For direct requests such as `Edit main.blood and build it`, it checks for both a file change and a current build result. When evidence is missing it prompts the model once to finish the work. These checks recognize common phrasings and can miss less direct requests. The agent never runs prose from a reply as a command.
+The agent calls one tool at a time and can take up to 24 model turns per task. After each result, the harness updates a short plan with the turns left, changed files, current checks and remaining work. For example, on `Edit main.blood and build it`, a failed build prompts a repair. After the edit, the next step becomes a fresh build. A request to run a check and report its result can finish with the observed failure.
+
+If the model answers early, the harness gives it one reminder for the current unfinished step. New work can earn another reminder. If the same diagnostic persists, the model can change approach or report the blocker. The harness skips a repeated call or cycle and asks for a different approach, then stops if repetition continues without progress. You can inspect these decisions in the session journal's `feedback` entries.
+
+The harness recognizes common requests for edits and commands and can miss less direct phrasing. It never runs prose from a reply as a command.
 
 Pass `--permission` to an interactive or one-shot run to override `MICRO_HCT_PERMISSION`.
 

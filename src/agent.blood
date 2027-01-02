@@ -82,16 +82,23 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> st
     let input = if s.context.is_empty() { task.clone() } else { "${s.context}\nTask: ${task}" }
     s.context = ""
     s.record("user", input)
-    let goals = task_goals(task)
-    for goal in goals {
+    let plan = TaskPlan { goals: task_goals(task) }
+    for goal in plan.goals {
         if !s.ws.can_attempt(goal) { fail Problem { msg: s.ws.task_hint(goal, task) } }
     }
-    if !goals.is_empty() { input.push("\nTask state: ${s.ws.task_hint(goals[0u64], task)}") }
-    let previous = ""
+    if !plan.goals.is_empty() {
+        let first = if plan.goals.contains(.Code) { TaskGoal.Code } else { plan.goals[0u64] }
+        input.push("\nTask state: ${s.ws.task_hint(first, task)}")
+    }
+    let guard = LoopGuard {}
     let problem = ""
-    let failed_writes: Vec<str> = []
-    let reminded = false
-    for _ in 0u64..24u64 {
+    let limit = 24u64
+    for turn in 0u64..limit {
+        if turn > 0u64 {
+            let feedback = plan.feedback(s.ws, limit - turn)
+            s.record("feedback", feedback)
+            input.push("\nCurrent task: ${clip(task, 1000u64)}\n${feedback}")
+        }
         child.write_all(input_line(input))?
         let raw = receive(mut child, .Reply, s.interactive)?
         let action = decode_action(raw) catch {
@@ -99,18 +106,19 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> st
             _ => ?,
         }
         if action.tool == "answer" {
-            if !problem.is_empty() { fail Problem { msg: problem } }
             if action.value.trim().is_empty() { fail Problem { msg: "Empty answer from Qwen." } }
-            let missing = s.ws.missing(goals)
-            if !failed_writes.is_empty() || !missing.is_empty() {
-                let hint = if failed_writes.is_empty() { missing.clone() } else {
-                    "Failed file changes still need correction. Read before editing: ${std.text.join(failed_writes, ", ")}."
-                }
-                if reminded { fail Problem { msg: "No tool result confirmed the requested action. ${hint}" } }
-                reminded = true
-                input = "The requested action has no tool result yet. ${hint}\nTask: ${clip(task, 1000u64)}"
+            let next = plan.next(s.ws)
+            if !next.is_empty() && next != plan.reminder && turn + 1u64 < limit {
+                plan.reminder = next.clone()
+                input = if !plan.failed_writes.is_empty() { "The last edit did not succeed." }
+                    else if s.ws.failure(true) is .Some(failed) { "Unresolved result: ${clip(failed.summary(), 500u64)}" }
+                    else { "The requested action has no tool result yet." }
                 s.record("feedback", input)
                 continue
+            }
+            if !problem.is_empty() { fail Problem { msg: problem } }
+            if !next.is_empty() && (!plan.failed_writes.is_empty() || s.ws.failure().is_none()) {
+                fail Problem { msg: "No tool result confirmed the requested action. ${next}" }
             }
             // Never let a plausible model answer overwrite an observed failure.
             let answer = if s.ws.failure() is .Some(failed) { "${failed.outcome()}. See the command output." }
@@ -118,8 +126,11 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> st
             s.record("assistant", answer)
             return answer
         }
-        if raw == previous { fail Problem { msg: "Qwen repeated the same tool call. Stopped to avoid a loop." } }
-        previous = raw.clone()
+        if !guard.allow(action)? {
+            input = "Repeated tool call skipped. Use a different approach or report what is blocking you."
+            s.record("feedback", input)
+            continue
+        }
         s.record("call", raw)
         if s.interactive {
             let label = if action.tool == "execute_bash_command" { action.label() } else { clip(action.label(), 120u64) }
@@ -133,24 +144,24 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str) -> st
         }
         s.record("tool", result)
         if !s.ws.allows(action) { fail Problem { msg: problem } }
-        if action.tool == "edit_file" || action.tool == "create_file" {
-            failed_writes.retain({ file => file != action.path })
-            if !problem.is_empty() { failed_writes.push(action.path.clone()) }
+        let write = action.tool == "edit_file" || action.tool == "create_file"
+        if write {
+            let path = if action.path.split("/").contains("..") { action.path.clone() } else { std.path.normalize(action.path) }
+            plan.failed_writes.retain({ file => file != path })
+            if !problem.is_empty() { plan.failed_writes.push(move path) }
+            else { plan.reminder = ""; plan.starter = false }
         }
         if s.interactive && !problem.is_empty() { micro_hct.ui.print_warning(result) }
         if s.ws.commands.len() > count {
             if s.interactive { micro_hct.ui.print_info(result) }
             if s.ws.commands[count].status == "interrupted" { fail Problem { msg: "Interrupted" } }
         }
-        input = "Tool result: ${result}\nCurrent task: ${clip(task, 1000u64)}"
-        if action.tool == "new_project" && s.ws.changed.contains("main.blood") {
-            input.push("\nThe starter executable already works. For custom behavior, read main.blood. Keep the entry point if possible, implement the logic in a function and test its return value. Preserve the exact case of requested text.")
-        } else if action.tool == "blood" && !s.ws.changed.is_empty() && s.ws.checks.contains("blood ${action.value} failed") {
-            input.push("\nWhen repairing code, read the affected file again before editing. Fix the diagnostic and rerun the failed command.")
-            if s.ws.permission == "trusted" { input.push(" Look up unfamiliar APIs with blood show --docs SYMBOL via Bash.") }
-        }
+        let created = action.tool == "new_project" && s.ws.commands.len() > count && s.ws.commands[count].status == "passed"
+        if created { plan.starter = s.ws.changed.contains("main.blood") }
+        guard.observe(action, result, created || (write && problem.is_empty()))
+        input = "Tool result: ${result}"
     }
-    fail Problem { msg: "Reached the 24-step task limit." }
+    fail Problem { msg: "Reached the ${limit}-step task limit." }
 }
 
 pub fn Session.report(s: Session, answer: str, error: bool) -> u8 needs { std.sys.Stdio } {

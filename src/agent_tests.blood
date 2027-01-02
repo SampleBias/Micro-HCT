@@ -155,6 +155,97 @@ test "a compound task needs file changes and current checks for every requested 
     assert ws.missing(goals).is_empty()
 }
 
+test "the next action follows evidence through repair, verification and remaining goals" {
+    let ws = Workspace { cwd: "/project", permission: "trusted" }
+    let plan = TaskPlan { goals: [.Build, .Code] }
+    assert plan.next(ws).starts_with("Use the file tools")
+    ws.changed.push("main.blood")
+    plan.starter = true
+    assert plan.feedback(ws, 23u64).contains("custom behavior")
+    plan.starter = false
+    assert plan.next(ws).contains("Run blood build")
+    let check = CommandRecord { tool: "blood", command: "blood check", exit_code: .Some(1u8) }
+    ws.commands.push(check.clone())
+    ws.checks.push("blood check failed")
+    let state = plan.feedback(ws, 17u64)
+    assert state.contains("17") && state.contains("main.blood") && state.contains("blood check failed")
+    assert state.contains("Fix the diagnostic") && state.contains("rerun blood check")
+    plan.failed_writes.push("main.blood")
+    assert plan.next(ws).contains("fresh read")
+    plan.failed_writes.clear()
+    ws.checks.clear()
+    assert plan.next(ws).contains("Rerun blood check")
+    check.status = "passed"
+    check.exit_code = .Some(0u8)
+    ws.commands.push(move check)
+    ws.checks.push("blood check passed")
+    assert plan.next(ws).contains("Run blood build")
+    ws.checks.push("blood build passed")
+    assert plan.next(ws).is_empty()
+    ws.checks.clear()
+    assert plan.next(ws).contains("Run blood build")
+}
+
+test "report-only tasks and launch errors do not request a code repair" {
+    let ws = Workspace { cwd: "/project", permission: "workspace" }
+    let plan = TaskPlan { goals: [.Check] }
+    let check = CommandRecord { tool: "blood", command: "blood check", exit_code: .Some(1u8) }
+    ws.commands.push(check.clone())
+    ws.checks.push("blood check failed")
+    assert plan.next(ws).is_empty() && ws.failure().is_some()
+    ws.changed.push("main.blood")
+    check.exit_code = .None
+    ws.commands.push(move check)
+    assert plan.next(ws).is_empty() && ws.failure().is_some()
+}
+
+test "an unchanged diagnostic allows a blocked answer and a new edit still needs verification" {
+    let ws = Workspace { cwd: "/project", permission: "trusted", changed: ["main.blood"] }
+    let plan = TaskPlan { goals: [.Code, .Test] }
+    let check = CommandRecord { tool: "blood", command: "blood test", exit_code: .Some(1u8), output: "missing dependency" }
+    ws.checks.push("blood test failed")
+    ws.commands.push(check.clone())
+    ws.commands.push(check.clone())
+    assert plan.next(ws).is_empty() && ws.failure().is_some()
+    assert plan.feedback(ws, 10u64).contains("Change approach")
+    ws.checks.clear()
+    assert plan.next(ws).contains("Rerun blood test")
+    check.output = "assertion failed"
+    ws.commands.push(move check)
+    ws.checks.push("blood test failed")
+    assert plan.next(ws).contains("Fix the diagnostic")
+    ws.commands.push(ws.commands[0u64].clone())
+    assert ws.repeated_diagnostic()
+    ws.commands.push(CommandRecord { tool: "blood", command: "blood test", status: "passed" })
+    ws.commands.push(ws.commands[0u64].clone())
+    assert !ws.repeated_diagnostic()
+}
+
+test "loop detection respects pagination, changed results and edits" {
+    let guard = LoopGuard {}
+    let read = Action { tool: "read_file", path: "app.blood" }
+    let page = Action { tool: "read_file", path: "app.blood", start_line: 20u64 }
+    guard.observe(read, "first", false)
+    assert !guard.allow(read)?
+    assert guard.allow(page)?
+    guard.observe(page, "second", false)
+    assert guard.allow(read)?
+    guard.observe(read, "new content", false)
+    assert guard.allow(page)?
+    guard.observe(page, "second", false)
+    assert !guard.allow(read)?
+    assert (try guard.allow(page)).is_err()
+    guard.observe(Action { tool: "edit_file", path: "app.blood" }, "Edited", true)
+    assert guard.allow(read)?
+    guard.observe(read, "first", false)
+    assert guard.allow(page)?
+    let build = Action { tool: "blood", value: "build" }
+    guard.observe(build, "failed", false)
+    guard.observe(Action { tool: "execute_bash_command", value: "./repair.sh" }, "passed", false)
+    guard.observe(read, "first", false)
+    assert guard.allow(build)?
+}
+
 test "only exact Blood verbs qualify as equivalent Bash commands" {
     for script in ["blood build --help", "blood build || true", "echo blood build", "blood test; pwd", "blood new ."] {
         let record = CommandRecord { tool: "execute_bash_command", command: script.clone() }

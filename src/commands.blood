@@ -28,27 +28,44 @@ pub fn CommandRecord.summary(r: CommandRecord) -> str {
 
 /// A shell prefix is insufficient evidence. For example, 'blood build --help'
 /// exits successfully without compiling anything.
-pub fn CommandRecord.is_gate(r: CommandRecord) -> bool {
-    if r.tool == "blood" { return true }
-    if r.tool != "execute_bash_command" { return false }
-    match r.command {
+pub fn blood_gate(command: str) -> bool {
+    match command {
         "blood check" | "blood lint" | "blood test" | "blood build" => true,
         _ => false,
     }
 }
 
+pub fn CommandRecord.is_gate(r: CommandRecord) -> bool {
+    r.tool == "blood" || (r.tool == "execute_bash_command" && blood_gate(r.command))
+}
+
 /// A successful retry resolves that command only. Preserve all attempts in the
 /// log, even when a later action repairs the failure.
-pub fn Workspace.failure(ws: Workspace) -> Option<CommandRecord> {
+pub fn Workspace.failure(ws: Workspace, gates_only: bool = false) -> Option<CommandRecord> {
     let seen: Vec<str> = []
     for i in 0u64..ws.commands.len() {
         let cmd = ws.commands[ws.commands.len() - i - 1u64]
+        if gates_only && !cmd.is_gate() { continue }
         let key = if cmd.tool == "new_project" { cmd.tool.clone() } else { "command:${cmd.command}" }
         if seen.contains(key) { continue }
         if cmd.status != "passed" { return .Some(cmd.clone()) }
         seen.push(move key)
     }
     .None
+}
+
+pub fn Workspace.repeated_diagnostic(ws: Workspace) -> bool {
+    let n = ws.commands.len()
+    if n < 2u64 { return false }
+    let last = ws.commands[n - 1u64]
+    if !last.is_gate() || !ws.checks.contains("${last.command} failed") || last.output.is_empty() { return false }
+    for i in 2u64..(n + 1u64) {
+        let prior = ws.commands[n - i]
+        if prior.command != last.command { continue }
+        if prior.status == "passed" { break }
+        if prior.status == last.status && prior.exit_code == last.exit_code && prior.output == last.output { return true }
+    }
+    false
 }
 
 pub fn Workspace.allows(ws: Workspace, action: Action) -> bool {
