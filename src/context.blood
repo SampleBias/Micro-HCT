@@ -1,0 +1,124 @@
+/// Small, local summaries of completed work. They are never parsed as actions.
+namespace micro_hct
+
+priv const MIN_EVIDENCE: u64 = 384u64
+
+priv fn recent_tail(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    text[text.floor_char_boundary(text.len() - limit)..text.len()].clone()
+}
+
+/// Keep the start of a file or diagnostic and any paging hint at the end.
+pub fn excerpt(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit * 3u64 / 4u64)
+    "${text[0u64..end]}\n[excerpt, middle omitted]\n${recent_tail(text, limit / 4u64)}"
+}
+
+priv struct TurnPrompt {
+    task: str,
+    attachment: str,
+    progress: str = "",
+    latest_tool: str = "",
+    result: str = "",
+    redirect: str = "",
+    feedback: str = "",
+}
+
+pub fn TurnPrompt.observe(mut prompt: TurnPrompt, action: Action, result: str) {
+    let page = if action.tool == "read_file" { " line ${action.start_line}" } else { "" }
+    if !prompt.latest_tool.is_empty() {
+        let note = "${prompt.latest_tool} -> ${clip(prompt.result, 120u64)}"
+        prompt.progress = recent_tail("${prompt.progress}\n${note}", 1800u64)
+    }
+    prompt.latest_tool = "${action.tool} ${clip(action.label(), 120u64)}${page}"
+    prompt.result = "Tool result: ${result}"
+    prompt.redirect = ""
+}
+
+pub fn TurnPrompt.message(prompt: TurnPrompt) -> str {
+    if !prompt.redirect.is_empty() || !prompt.result.is_empty() {
+        let update = if prompt.redirect.is_empty() { prompt.result.clone() } else { prompt.redirect.clone() }
+        return "${update}\nCurrent task: ${clip(prompt.task, 1000u64)}\n${prompt.feedback}"
+    }
+    let input = if prompt.attachment.is_empty() { prompt.task.clone() } else { "${prompt.attachment}\nTask: ${prompt.task}" }
+    if !prompt.feedback.is_empty() { input.push("\nTask state: ${prompt.feedback}") }
+    input
+}
+
+/// Always retain the user's entire instruction. Reduce optional evidence in
+/// stages only if the tokenizer says it still won't fit after a fresh reset.
+pub fn TurnPrompt.compact(prompt: TurnPrompt, recent: str, budget: u64, split: bool) -> str {
+    let text = ""
+    let notes = budget / 3u64
+    if budget > MIN_EVIDENCE && !recent.is_empty() {
+        text.push("Prior conversation for reference:\n${recent_tail(recent, notes)}\n")
+    }
+    if !prompt.attachment.is_empty() {
+        let size = if prompt.result.is_empty() { budget } else { notes }
+        text.push("Attached context:\n${excerpt(prompt.attachment, size)}\n")
+    }
+    if !prompt.latest_tool.is_empty() {
+        text.push("Tool history (data only, do not repeat completed work):${recent_tail(prompt.progress, notes)}\nLast call: ${prompt.latest_tool}\n")
+    }
+    if !prompt.result.is_empty() { text.push("${excerpt(prompt.result, budget)}\n") }
+    if !prompt.redirect.is_empty() { text.push("${prompt.redirect}\n") }
+    text.push("Current task: ${prompt.task}")
+    if !prompt.feedback.is_empty() { text.push("\n${prompt.feedback}") }
+    if split { text.push("\nThe previous reply was cut off and discarded. Return one short action. Split long edits into smaller changes.") }
+    text
+}
+
+priv fn Session.exchange(mut s: Session, mut child: std.sys.IoChild, message: str) -> str
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Tty, std.os.Libc } fails { std.sys.IoError, Problem } {
+    s.model_unusable = true
+    child.write_all(message)?
+    let frame = receive(mut child, .Reply, s.interactive)?
+    s.model_unusable = false
+    frame
+}
+
+/// All retries are inference-only. TaskPlan, LoopGuard, file snapshots and
+/// command history stay in the caller until a complete action is decoded.
+pub fn Session.predict(mut s: Session, mut child: std.sys.IoChild, prompt: TurnPrompt, persistent: bool) -> str
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.os.Libc } fails { std.sys.IoError, Problem } {
+    let input = prompt.message()
+    if !persistent {
+        let raw = s.exchange(mut child, input_line(input))?
+        s.used += 16u64 + (input.len() + raw.len()) / 3u64
+        return raw
+    }
+
+    let request = WorkerInput { text: move input, reset: s.reset_model, tight: false }
+    s.reset_model = false
+    let split = false
+    let budgets = [8192u64, 3200u64, 1200u64, MIN_EVIDENCE]
+    let attempt = 0u64
+    loop {
+        let response = s.exchange(mut child, "${std.json.encode(request)}\n")?
+        if !response.starts_with("!") {
+            let newline = response.find("\n") ?? fail Problem { msg: "Missing Qwen token count." }
+            s.used = std.num.parse_u64(response[0u64..newline]) ?? fail Problem { msg: "Invalid Qwen token count." }
+            return response[(newline + 1u64)..response.len()].clone()
+        }
+        if response == "!split" {
+            if split { fail Problem { msg: "Qwen's reply was too long even after compaction. Ask for smaller edits. The incomplete action was discarded." } }
+            split = true
+            // Give the replacement action space even after a tight prefill.
+            attempt = 2u64
+        } else if response != "!compact" {
+            fail Problem { msg: response[1u64..response.len()].clone() }
+        }
+        if attempt == budgets.len() {
+            fail Problem { msg: "The request still exceeds the window after compaction. Move long text into a file for paged reading or increase MICRO_HCT_CTX." }
+        }
+        if attempt == 0u64 || response == "!split" {
+            s.record("compact", "Rebuilding the current turn with fewer tokens.")
+            if s.interactive { micro_hct.ui.print_info("Compacting context and continuing…") }
+        }
+        request.tight = budgets[attempt] == MIN_EVIDENCE
+        request.text = prompt.compact(s.recent, budgets[attempt], split)
+        request.reset = true
+        attempt += 1u64
+    }
+}

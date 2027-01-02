@@ -49,6 +49,24 @@ code=0
 [[ $code == 42 ]]
 echo "Live conversation, Bash and build passed."
 
+# The alternating letters and digits exceed a 4096-token window. Keep the
+# answer at both ends so the test also checks the attachment survives clipping.
+mkdir "$work/notes"
+awk 'BEGIN {
+  print "The release codename is Plumtree."
+  for (i=0; i<2940; i++) printf "a1"
+  print "\nThe release codename is Plumtree."
+}' >"$work/notes/notes.md"
+export XDG_STATE_HOME="$work/compact-state"
+printf '%s\n' '/add notes.md' 'What is the release codename in the attached notes? Answer only with its name.' 'hello' 'exit' |
+  MICRO_HCT_CTX=4096 "$root/micro-hct" agent --permission read-only --workspace "$work/notes" >"$work/compact" 2>&1
+log=("$XDG_STATE_HOME"/micro-hct/sessions/*.jsonl)
+grep -q '"role":"compact"' "${log[0]}"
+grep -qi '"role":"assistant".*Plumtree' "${log[0]}"
+[[ $(grep -c '"role":"assistant"' "${log[0]}") == 2 ]]
+[[ $(grep -c 'Qwen 3.5 ready' "$work/compact") == 1 ]]
+echo "Live compaction and follow-up passed."
+
 # Test the behavior independently of the model's own assertions and answer.
 mkdir "$work/new"
 "$root/micro-hct" run --workspace "$work/new" \

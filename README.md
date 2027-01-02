@@ -55,6 +55,12 @@ work="$(mktemp -d)"
 
 `./micro-hct runtime install` and `./micro-hct model install` prepare the two dependencies separately. `./micro-hct doctor` checks the runtime and verifies the cached model. `./micro-hct status` prints paths without downloading.
 
+### Long sessions
+
+The pinned worker counts the incoming tokens before inference and reserves up to 1,536 tokens for a reply. When space runs low, it clears the conversation cache while keeping Qwen loaded. Micro-HCT continues with the full request, tool progress, current checks and the latest result. It keeps recent conversation when space allows. Large attachments and tool results may become marked excerpts. The session journal records each compaction under `compact`.
+
+If an action runs out of room mid-reply, Micro-HCT discards the partial action and asks once for a shorter one. Completed edits and commands stay recorded. For a single request that exceeds even a fresh window, put the long text in a file and ask the agent to read it in sections.
+
 ## Session menu
 
 | Input | Action |
@@ -112,7 +118,7 @@ Local journals can contain code, prompts and tool output. They are created with 
 | Setting | Default |
 | --- | --- |
 | `MICRO_HCT_PERMISSION` | `trusted`. Set `workspace` or `read-only` to restrict agent tools |
-| `MICRO_HCT_CTX` | `8192` tokens. Prompt usage is an estimate |
+| `MICRO_HCT_CTX` | Defaults to `8192` tokens. The pinned worker reports token usage after each reply. Standalone completion binaries use their own context handling and an estimated count |
 | `MICRO_HCT_GPU_LAYERS` | `auto`. Set `0` to force CPU |
 | `MICRO_HCT_OFFLINE` | Set `1` to prevent runtime and GGUF downloads |
 | `MICRO_HCT_PIN_HEADER` | Set `false` for normal terminal scrollback |

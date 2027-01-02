@@ -35,6 +35,52 @@ test "interactive tool input cannot exhaust a shared prediction budget" {
     }
 }
 
+test "reserve space for generation before decoding staged tokens" {
+    assert reply_reserve(4096u32, false) == 1024u32
+    assert reply_reserve(8192u32, false) == 1536u32
+    assert reply_reserve(131072u32, false) == 1536u32
+    assert reply_reserve(4096u32, true) == 256u32
+}
+
+test "compaction preserves instructions, tool progress and Unicode page boundaries" {
+    let data = micro_hct.ui.repeat_str("🩸", 1500u64)
+    let task = "Update main.blood ${micro_hct.ui.repeat_str("x", 1250u64)} then run blood check"
+    let prompt = TurnPrompt { task: task.clone(), attachment: "Notes: ${data} end of note" }
+    prompt.observe(Action { tool: "edit_file", path: "main.blood", value: "new" }, "Edited main.blood")
+    prompt.observe(Action { tool: "read_file", path: "main.blood", start_line: 208u64 },
+        "fn example()\n${data}\n[truncated, continue with start_line 389]")
+    prompt.feedback = "Changed: main.blood. Next: run blood check."
+    let compact = prompt.compact("User: earlier question", 1200u64, false)
+    assert compact.contains(task) && compact.contains(prompt.feedback)
+    assert compact.contains("earlier question") && compact.contains("end of note")
+    assert compact.contains("Edited main.blood") && compact.contains("read_file main.blood line 208")
+    assert compact.contains("fn example()") && compact.contains("start_line 389")
+    assert compact.contains("middle omitted") && !compact.contains("�")
+    assert compact.len() < prompt.message().len()
+    let retry = prompt.compact("", 384u64, true)
+    assert retry.contains("one short action") && retry.contains(task)
+    assert !retry.contains("earlier question")
+}
+
+test "last compaction drops previous conversation before rejecting a large request" {
+    let task = micro_hct.ui.repeat_str("a", 3700u64)
+    let prompt = TurnPrompt { task: task.clone(), attachment: "" }
+    let prior = micro_hct.ui.repeat_str("x", 200u64)
+    assert prompt.compact(prior, 384u64, false) == "Current task: ${task}"
+}
+
+test "a skipped call does not replace the last tool result during compaction" {
+    let prompt = TurnPrompt { task: "Inspect main.blood", attachment: "" }
+    prompt.observe(Action { tool: "read_file", path: "main.blood" }, "namespace sample")
+    prompt.redirect = "Repeated tool call skipped."
+    assert prompt.message().contains(prompt.redirect) && !prompt.message().contains("namespace sample")
+    let compact = prompt.compact("", 384u64, false)
+    assert compact.contains("namespace sample") && compact.contains(prompt.redirect)
+    prompt.observe(Action { tool: "list_directory", path: "." }, "main.blood")
+    assert prompt.redirect.is_empty() && prompt.progress.contains("namespace sample")
+    assert !prompt.progress.contains("skipped")
+}
+
 test "the selected permission controls both the Qwen prompt and grammar" {
     provide { std.sys.Env.Test } {
         assert config()?.permission == "trusted"

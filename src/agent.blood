@@ -22,6 +22,7 @@ pub struct Session {
     pub log: str,
     pub used: u64 = 0u64,
     pub context: str = "",
+    pub recent: str = "",
     pub pending: str = "",
     pub reset_model: bool = false,
     pub model_unusable: bool = false,
@@ -31,7 +32,6 @@ pub struct Session {
 }
 
 pub fn Session.record(mut s: Session, role: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
-    s.used += 8u64 + text.len() / 3u64
     if s.log.is_empty() { return }
     let event = Event { role: role.clone(), text: text.clone() }
     try {
@@ -66,7 +66,7 @@ priv fn Workspace.perform(mut ws: Workspace, action: Action, origin: CommandOrig
     }
 }
 
-priv fn Action.label(action: Action) -> str {
+pub fn Action.label(action: Action) -> str {
     match action.tool {
         "blood" | "new_project" | "search_code" => action.value.clone(),
         "execute_bash_command" => std.json.encode(action.value),
@@ -81,33 +81,28 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str, persi
     s.ws.commands.clear()
     s.ws.changed.clear()
     s.ws.checks.clear()
-    let input = if s.context.is_empty() { task.clone() } else { "${s.context}\nTask: ${task}" }
-    s.context = ""
-    s.record("user", input)
+    let prompt = TurnPrompt { task: task.clone(), attachment: std.mem.take(mut s.context) }
+    s.record("user", prompt.message())
     let plan = TaskPlan { goals: task_goals(task) }
     for goal in plan.goals {
         if !s.ws.can_attempt(goal) { fail Problem { msg: s.ws.task_hint(goal, task) } }
     }
     if !plan.goals.is_empty() {
         let first = if plan.goals.contains(.Code) { TaskGoal.Code } else { plan.goals[0u64] }
-        input.push("\nTask state: ${s.ws.task_hint(first, task)}")
+        prompt.feedback = s.ws.task_hint(first, task)
     }
     let guard = LoopGuard {}
     let problem = ""
     let limit = 24u64
     for turn in 0u64..limit {
         if turn > 0u64 {
-            let feedback = plan.feedback(s.ws, limit - turn)
-            s.record("feedback", feedback)
-            input.push("\nCurrent task: ${clip(task, 1000u64)}\n${feedback}")
+            prompt.feedback = plan.feedback(s.ws, limit - turn)
+            if plan.goals.is_empty() && prompt.latest_tool.starts_with("list_directory ") && problem.is_empty() {
+                prompt.feedback.push(" If asked what this directory contains, use the answer tool now to summarize the listing. Only inspect further for specific details the user requested.")
+            }
+            s.record("feedback", prompt.feedback)
         }
-        let message = if persistent { worker_input(input, s.reset_model) } else { input_line(input) }
-        s.reset_model = false
-        child.write_all(message) catch { err => { s.model_unusable = true; fail err } }
-        let raw = receive(mut child, .Reply, s.interactive) catch {
-            err => { s.model_unusable = true; fail err },
-        }
-        if persistent && raw.starts_with("!") { fail Problem { msg: raw[1u64..raw.len()].clone() } }
+        let raw = s.predict(mut child, prompt, persistent)?
         let action = decode_action(raw) catch {
             std.json.Bad { .. } => fail Problem { msg: "Invalid JSON from Qwen. No tool was run for this reply." },
             _ => ?,
@@ -117,10 +112,10 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str, persi
             let next = plan.next(s.ws)
             if !next.is_empty() && next != plan.reminder && turn + 1u64 < limit {
                 plan.reminder = next.clone()
-                input = if !plan.failed_writes.is_empty() { "The last edit did not succeed." }
+                prompt.redirect = if !plan.failed_writes.is_empty() { "The last edit did not succeed." }
                     else if s.ws.failure(true) is .Some(failed) { "Unresolved result: ${clip(failed.summary(), 500u64)}" }
                     else { "The requested action has no tool result yet." }
-                s.record("feedback", input)
+                s.record("feedback", prompt.redirect)
                 continue
             }
             if !problem.is_empty() { fail Problem { msg: problem } }
@@ -131,11 +126,12 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str, persi
             let answer = if s.ws.failure() is .Some(failed) { "${failed.outcome()}. See the command output." }
                 else { action.value.clone() }
             s.record("assistant", answer)
+            s.recent = recent_tail("${s.recent}User: ${excerpt(task, 600u64)}\nAssistant: ${excerpt(answer, 600u64)}\n", 2000u64)
             return answer
         }
         if !guard.allow(action)? {
-            input = "Repeated tool call skipped. Use a different approach or report what is blocking you."
-            s.record("feedback", input)
+            prompt.redirect = "Repeated tool call skipped. Use a different approach or report what is blocking you."
+            s.record("feedback", prompt.redirect)
             continue
         }
         s.record("call", raw)
@@ -166,7 +162,7 @@ pub fn Session.task(mut s: Session, mut child: std.sys.IoChild, task: str, persi
         let created = action.tool == "new_project" && s.ws.commands.len() > count && s.ws.commands[count].status == "passed"
         if created { plan.starter = s.ws.changed.contains("main.blood") }
         guard.observe(action, result, created || (write && problem.is_empty()))
-        input = "Tool result: ${result}"
+        prompt.observe(action, result)
     }
     fail Problem { msg: "Reached the ${limit}-step task limit." }
 }

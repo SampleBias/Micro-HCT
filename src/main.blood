@@ -122,7 +122,7 @@ priv fn start(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     if interactive { micro_hct.ui.print_info("  Verifying ${MODEL} …") }
     let bin = ensure_runtime(cfg)?
     let model = ensure_model(cfg)?
-    let worker: Option<std.sys.Command> = if interactive { worker_command(cfg, bin, model)? } else { .None }
+    let worker = worker_command(cfg, bin, model)?
     let completion = model_command(cfg, bin, model)
     let cmd = worker.clone() ?? completion
     let persistent = worker.is_some()
@@ -135,13 +135,15 @@ priv fn start(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         defer std.sys.IoChild.abort(move child)
         let _ = receive(mut child, .Loading, interactive) catch {
             Problem { msg } => {
-                if !interactive { fail Problem { msg: move msg } }
-                micro_hct.ui.print_error(msg)
                 if persistent && msg != "Interrupted" {
-                    micro_hct.ui.print_warning("Retrying with llama-completion.")
+                    std.sys.Stdio.eprintln("${msg} Retrying with llama-completion.")
                     cmd = model_command(cfg, bin, model)
                     persistent = false
-                } else { task = "" }
+                } else {
+                    if !interactive { fail Problem { msg: move msg } }
+                    micro_hct.ui.print_error(msg)
+                    task = ""
+                }
                 continue
             },
             _ => ?,
@@ -149,7 +151,7 @@ priv fn start(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         s.reset_model = false
         s.model_unusable = false
         if !interactive {
-            let answer = s.task(mut child, task) catch {
+            let answer = s.task(mut child, task, persistent) catch {
                 Problem { msg } => return s.report(msg, true),
                 std.sys.IoError { kind, path } => return s.report("${kind} at ${path}", true),
             }

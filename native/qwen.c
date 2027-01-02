@@ -91,6 +91,7 @@ uint64_t micro_qwen_open(const char *library, const char *directory, const char 
     if (!q->context) goto failed;
     q->vocab = q->llama_model_get_vocab(q->model);
     q->capacity = q->llama_n_ctx(q->context);
+    if (q->capacity > context_size) q->capacity = context_size;
     q->tokens = calloc(q->capacity, sizeof(*q->tokens));
     if (!q->tokens) goto failed;
     return (uint64_t)(uintptr_t)q;
@@ -105,6 +106,17 @@ void micro_qwen_reset(uint64_t handle) {
     q->llama_memory_clear(q->llama_get_memory(q->context), true);
     q->used = 0;
     q->pending = 0;
+}
+
+// Prefill only tokenizes. Include those staged tokens so the worker can decide
+// whether to compact before doing any expensive decoding.
+uint32_t micro_qwen_used(uint64_t handle) {
+    const struct qwen *q = (const struct qwen *)(uintptr_t)handle;
+    return q->used + q->pending;
+}
+
+uint32_t micro_qwen_capacity(uint64_t handle) {
+    return ((const struct qwen *)(uintptr_t)handle)->capacity;
 }
 
 static int decode(struct qwen *q, llama_token *tokens, int32_t count) {

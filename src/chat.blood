@@ -47,6 +47,7 @@ priv fn Session.navigate(mut s: Session, raw: str) needs { std.sys.Env, std.sys.
 
 priv fn Session.reset_context(mut s: Session) needs { std.sys.Fs, std.sys.Stdio } {
     s.context = ""
+    s.recent = ""
     s.reset_model = true
     s.record("workspace", s.ws.cwd)
     s.used = 0u64
